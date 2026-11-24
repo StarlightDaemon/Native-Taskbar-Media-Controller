@@ -676,6 +676,8 @@ struct MediaState {
     double playbackRate = 1.0;  // listen speed; 1.0 = normal
     bool canSkipForward  = false; // SMTC Controls.IsNextEnabled — next track/chapter
     bool canSkipBackward = false; // SMTC Controls.IsPreviousEnabled — previous track/chapter
+    bool isShuffle = false;       // SC-HT-3: PlaybackInfo.IsShuffleActive (false when unsupported)
+    int  repeatMode = 0;          // SC-HT-3: 0 = off/unsupported, 1 = repeat track, 2 = repeat list
     int64_t positionMs = 0;
     int64_t durationMs = 0;
     bool isAudiobook = false;          // true when durationMs > 1 hour
@@ -761,6 +763,11 @@ static DWORD  g_FlyoutThreadId = 0;
 static std::mutex   g_FlyoutContentMutex;
 static std::wstring g_FlyoutTitleStr;
 static std::wstring g_FlyoutArtistStr;
+
+// SC-HT-3: shuffle / repeat state of the active session, shown as small icons in
+// the flyout. Written on the XAML UI thread, read on the flyout thread.
+static std::atomic<bool> g_FlyoutShuffle{ false };
+static std::atomic<int>  g_FlyoutRepeat{ 0 };   // 0 off, 1 track, 2 list
 
 // Flyout album art — decoded to HBITMAP once per track on the XAML thread,
 // drawn via StretchBlt on the flyout thread. Mutex prevents torn reads/writes.
@@ -1206,6 +1213,34 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         fPrev = (HFONT)SelectObject(hdc, fArtist);
         SetTextColor(hdc, clrArtist);
         RECT rArtist = { pad, textTop + textH / 2, W - pad, H - pad };
+
+        // SC-HT-3: shuffle / repeat icons (Segoe MDL2 Assets), right-aligned on the
+        // artist row; drawn only when active, so unsupported sources show nothing.
+        {
+            std::wstring icons;
+            if (g_FlyoutShuffle.load()) icons += L"\uE8B1";            // Shuffle
+            int rep = g_FlyoutRepeat.load();
+            if (rep == 1)      { if (!icons.empty()) icons += L' '; icons += L"\uE8ED"; } // Repeat one
+            else if (rep == 2) { if (!icons.empty()) icons += L' '; icons += L"\uE8EE"; } // Repeat all
+            if (!icons.empty()) {
+                HFONT fIcon = CreateFontW(
+                    -MulDiv(12, logPx, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
+                HFONT fOld = (HFONT)SelectObject(hdc, fIcon);
+                SIZE isz = {};
+                GetTextExtentPoint32W(hdc, icons.c_str(), (int)icons.size(), &isz);
+                SetTextColor(hdc, clrTitle);
+                RECT rIcons = rArtist;
+                rIcons.left = rArtist.right - isz.cx;
+                DrawTextW(hdc, icons.c_str(), -1, &rIcons,
+                          DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+                SelectObject(hdc, fOld);
+                DeleteObject(fIcon);
+                SetTextColor(hdc, clrArtist);
+                rArtist.right -= isz.cx + MulDiv(8, logPx, 96);  // keep artist text clear of the icons
+            }
+        }
         DrawTextW(hdc, artist.c_str(), -1, &rArtist,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(hdc, fPrev);
@@ -1624,13 +1659,18 @@ static Grid BuildWidget() {
     root.PointerEntered(PointerEventHandler(
         [](IInspectable const&, PointerRoutedEventArgs const&) {
             std::wstring title, artist;
+            bool shuffle = false; int repeat = 0;
             {
                 std::lock_guard<std::mutex> mk(g_MediaMutex);
                 if (g_ActiveSessionIndex >= 0 && g_ActiveSessionIndex < g_MediaStateCount) {
                     title  = g_MediaStates[g_ActiveSessionIndex].title;
                     artist = g_MediaStates[g_ActiveSessionIndex].artist;
+                    shuffle = g_MediaStates[g_ActiveSessionIndex].isShuffle;
+                    repeat  = g_MediaStates[g_ActiveSessionIndex].repeatMode;
                 }
             }
+            g_FlyoutShuffle.store(shuffle);
+            g_FlyoutRepeat.store(repeat);
             {
                 std::lock_guard<std::mutex> lk(g_FlyoutContentMutex);
                 g_FlyoutTitleStr  = std::move(title);
@@ -1860,6 +1900,8 @@ static void ApplyStateToWidget(Grid widget) {
     IRandomAccessStreamReference thumbnailRef{ nullptr };
     int64_t positionMs = 0, durationMs = 0;
     bool isAudiobook = false;
+    bool isShuffle = false;
+    int  repeatMode = 0;
     SessionSource source = SessionSource::Unknown;
     {
         std::lock_guard<std::mutex> g(g_MediaMutex);
@@ -1867,6 +1909,8 @@ static void ApplyStateToWidget(Grid widget) {
         activeIdx = g_ActiveSessionIndex;
         if (activeIdx >= 0 && activeIdx < count) {
             auto& m = g_MediaStates[activeIdx];
+            isShuffle        = m.isShuffle;
+            repeatMode       = m.repeatMode;
             title            = m.title;
             artist           = m.artist;
             isPlaying        = m.isPlaying;
@@ -2025,6 +2069,13 @@ static void ApplyStateToWidget(Grid widget) {
     if (skipFwdBtn)
         AutomationProperties::SetName(skipFwdBtn,
             isAudiobook ? L"Next chapter" : L"Skip forward");
+
+    // SC-HT-3: keep the flyout's shuffle/repeat icons in step with the active
+    // session, and repaint the flyout if it is open and the state changed.
+    if (g_FlyoutShuffle.exchange(isShuffle) != isShuffle
+        || g_FlyoutRepeat.exchange(repeatMode) != repeatMode) {
+        if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_UPDATE, 0, 0);
+    }
 
     // Album art: clear on no-media, else kick off async load
     if (artEl) {
@@ -2421,6 +2472,8 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
     bool playing = false;
     double playbackRate = 1.0;
     bool canSkipForward = false, canSkipBackward = false;
+    bool isShuffle = false;
+    int  repeatMode = 0;
     IRandomAccessStreamReference newThumbRef{ nullptr };
     int64_t posMs = 0, durMs = 0;
     try {
@@ -2491,6 +2544,16 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
                 canSkipForward  = ctrls.IsNextEnabled();
                 canSkipBackward = ctrls.IsPreviousEnabled();
             }
+            // SC-HT-3: shuffle and repeat (both IReference — null when the source
+            // doesn't report them, which we treat as off).
+            if (auto shufRef = pb.IsShuffleActive()) isShuffle = shufRef.Value();
+            if (auto repRef = pb.AutoRepeatMode()) {
+                switch (repRef.Value()) {
+                case Windows::Media::MediaPlaybackAutoRepeatMode::Track: repeatMode = 1; break;
+                case Windows::Media::MediaPlaybackAutoRepeatMode::List:  repeatMode = 2; break;
+                default: repeatMode = 0; break;
+                }
+            }
         }
     } WH_CATCH(L"UpdateOneSessionAsync")
 
@@ -2529,6 +2592,8 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
             && std::fabs(m.playbackRate - playbackRate) < 0.001
             && m.canSkipForward == canSkipForward
             && m.canSkipBackward == canSkipBackward
+            && m.isShuffle == isShuffle
+            && m.repeatMode == repeatMode
             && m.isAudiobook == isAb
             && m.positionFormatted == posFmt) co_return;
         m.title          = title;
@@ -2537,6 +2602,8 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
         m.playbackRate   = playbackRate;
         m.canSkipForward  = canSkipForward;
         m.canSkipBackward = canSkipBackward;
+        m.isShuffle       = isShuffle;
+        m.repeatMode      = repeatMode;
         m.isAudiobook        = isAb;
         m.positionFormatted  = posFmt;
 

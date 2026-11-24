@@ -4,7 +4,18 @@
 
 ## Active
 
-Nothing is open, deferred or held. All entries below are closed (OL-12 closed 2026-11-23).
+- **OL-15** — held: owner. SC-HT-3 live test (below).
+
+All other entries below are closed.
+
+## OL-15: SC-HT-3 shuffle/repeat flyout icons — live test
+
+- **Status:** held: owner
+- **Gate:** loading the mod in Windhawk is the owner's step (AGENTS.md).
+- **What exists:** branch `claude/sc-ht-3` (code complete, reviewed by reading only; never compiled or run). `MediaState` gains `isShuffle` and `repeatMode`, read from `PlaybackInfo.IsShuffleActive` / `AutoRepeatMode` in `UpdateOneSessionAsync`; the flyout draws Segoe MDL2 shuffle / repeat-all / repeat-one icons on the artist line, only when on.
+- **Next step:** load the mod from the branch file, play something in Spotify (reports both) and in a browser (reports neither), toggle shuffle/repeat, hover the widget. Success: icons appear and clear within about a second; no icons for sources that don't report them; artist text stays clear of the icons. If it passes, merge to `main`; it ships with the next release.
+- **Not planned here:** an icon on the taskbar widget itself (kept the widget uncluttered); no setting to turn the icons off.
+
 
 ## ~~OL-12: CURRENT_STATE.md release-note accretion (audit P3 residue)~~ closed (2026-11-23)
 

@@ -30,7 +30,7 @@ This file and `.raiden/state/` are authoritative for this repo. Read in this ord
 2. The `## Active` section at the top of `.raiden/state/OPEN_LOOPS.md`: open, deferred and held items (statuses: `open`, `deferred`, `held: <who>`, `no-action`, `accepted`, `closed`).
 3. Only when needed: `DECISIONS.md`, `WORK_LOG.md` and `docs/audit-reports/` (history and evidence). `AUDIT_LOG.md`, `FORK_REVIEW_LOG.md` and the `last-*.md` files in `.raiden/state/` are gitignored, so they exist only in the main checkout.
 
-Current picture: nothing open. Every loop is closed; the next feature candidates are listed under Scope in `CURRENT_STATE.md`.
+Current picture: one held loop (OL-15, live test of SC-HT-3 by the owner); everything else is closed. The next feature candidates are listed under Scope in `CURRENT_STATE.md`.
 
 Update `CURRENT_STATE.md` and `OPEN_LOOPS.md` when you finish or pause work. Keep one home per fact and link evidence; don't paste it in. Never renumber or reuse a loop or decision ID. Medium+ audit findings become loops.
 
