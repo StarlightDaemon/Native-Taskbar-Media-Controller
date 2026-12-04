@@ -4,7 +4,16 @@
 
 ## Active
 
-Nothing is open, deferred or held. All entries below are closed (OL-12 closed 2026-11-23).
+- **OL-16 · open** — Complete asynchronous teardown. Implement the remaining lifetime guarantees and verify them during owner-authorized unload testing.
+- **OL-17 · held: owner** — Runtime acceptance of the worker, artwork and settings changes. Loading the branch in Windhawk requires owner approval.
+
+### OL-16 · Asynchronous callbacks during hot unload
+
+The worker stop event, joined threads, worker-owned manager request and synchronous widget cleanup address part of the December safety review. Dispatcher jobs at low priority, subscriptions on retained XAML objects and media/artwork coroutines still need an end-to-end lifetime guarantee. The current five-second drain can expire with work outstanding. Track pending work through completion or cancellation and keep apartments that must run continuations alive until that work finishes. Verify delayed providers, queued UI work and repeated unload in an owner-authorized session. Keep the branch out of releases until this is resolved.
+
+### OL-17 · Worker, artwork and settings acceptance
+
+The branch replaces the shared temp-file icon, bounds thumbnail input and decoded pixels, joins dedicated workers and publishes settings as a snapshot. Local verification covers compilation, linking, the in-memory icon and decoding, image size boundaries, and early and delayed worker stops. During owner-authorized runtime testing, check cold and warm startup, session switching during art loads, normal and missing artwork, Libby, fullscreen transitions, settings changes and changing position back to Right. Coordinate the independent OL-15 feature branch before integration.
 
 ## ~~OL-12: CURRENT_STATE.md release-note accretion (audit P3 residue)~~ closed (2026-11-23)
 

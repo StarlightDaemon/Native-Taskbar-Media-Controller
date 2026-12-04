@@ -15,9 +15,8 @@
 # Native Taskbar Media Controller
 
 Inserts the widget directly into the taskbar's own XAML tree (`Grid#RootGrid`
-under `Taskbar.TaskbarFrame`). No overlay window, no `SetLayeredWindowAttributes`,
-no GDI painting loop. The widget inherits correct z-ordering, auto-hide handling,
-and DPI scaling from the taskbar itself.
+under `Taskbar.TaskbarFrame`). The widget inherits the taskbar's z-ordering,
+auto-hide handling, and DPI scaling. The hover flyout uses its own Win32 window.
 
 ## Features
 
@@ -200,30 +199,40 @@ struct ModSettings {
     bool marqueeScroll = true;
     bool flyoutTransparent = false;
     WidgetPosition widgetPosition = WidgetPosition::Right;
-} g_Settings;
+};
+static ModSettings g_Settings;
+static std::mutex g_SettingsMutex;
+
+static ModSettings GetSettings() {
+    std::lock_guard<std::mutex> lock(g_SettingsMutex);
+    return g_Settings;
+}
 
 static void LoadSettings() {
-    g_Settings.panelWidth   = Wh_GetIntSetting(L"PanelWidth");
-    g_Settings.panelHeight  = Wh_GetIntSetting(L"PanelHeight");
-    g_Settings.fontSize     = Wh_GetIntSetting(L"FontSize");
-    g_Settings.offsetX      = Wh_GetIntSetting(L"OffsetX");
-    g_Settings.hideFullscreen    = Wh_GetIntSetting(L"HideFullscreen") != 0;
-    g_Settings.showProgress      = Wh_GetIntSetting(L"ShowProgress") != 0;
-    g_Settings.adaptiveTextColor  = Wh_GetIntSetting(L"AdaptiveTextColor") != 0;
-    g_Settings.marqueeScroll      = Wh_GetIntSetting(L"MarqueeScroll") != 0;
-    g_Settings.flyoutTransparent  = Wh_GetIntSetting(L"FlyoutTransparent") != 0;
-    if (g_Settings.panelWidth   <= 0) g_Settings.panelWidth = 300;
-    if (g_Settings.panelHeight  <= 0) g_Settings.panelHeight = 40;
-    if (g_Settings.fontSize     <= 0) g_Settings.fontSize = 11;
-    if (g_Settings.offsetX      <  0) g_Settings.offsetX = 8;
+    ModSettings settings;
+    settings.panelWidth   = Wh_GetIntSetting(L"PanelWidth");
+    settings.panelHeight  = Wh_GetIntSetting(L"PanelHeight");
+    settings.fontSize     = Wh_GetIntSetting(L"FontSize");
+    settings.offsetX      = Wh_GetIntSetting(L"OffsetX");
+    settings.hideFullscreen    = Wh_GetIntSetting(L"HideFullscreen") != 0;
+    settings.showProgress      = Wh_GetIntSetting(L"ShowProgress") != 0;
+    settings.adaptiveTextColor  = Wh_GetIntSetting(L"AdaptiveTextColor") != 0;
+    settings.marqueeScroll      = Wh_GetIntSetting(L"MarqueeScroll") != 0;
+    settings.flyoutTransparent  = Wh_GetIntSetting(L"FlyoutTransparent") != 0;
+    if (settings.panelWidth   <= 0) settings.panelWidth = 300;
+    if (settings.panelHeight  <= 0) settings.panelHeight = 40;
+    if (settings.fontSize     <= 0) settings.fontSize = 11;
+    if (settings.offsetX      <  0) settings.offsetX = 8;
     PCWSTR pos = Wh_GetStringSetting(L"WidgetPosition");
-    if (wcscmp(pos, L"Left") == 0)
-        g_Settings.widgetPosition = WidgetPosition::Left;
-    else if (wcscmp(pos, L"Center") == 0)
-        g_Settings.widgetPosition = WidgetPosition::Center;
+    if (pos && wcscmp(pos, L"Left") == 0)
+        settings.widgetPosition = WidgetPosition::Left;
+    else if (pos && wcscmp(pos, L"Center") == 0)
+        settings.widgetPosition = WidgetPosition::Center;
     else
-        g_Settings.widgetPosition = WidgetPosition::Right;
-    Wh_FreeStringSetting(pos);
+        settings.widgetPosition = WidgetPosition::Right;
+    if (pos) Wh_FreeStringSetting(pos);
+    std::lock_guard<std::mutex> lock(g_SettingsMutex);
+    g_Settings = settings;
 }
 
 // ---------- GSMTC multi-session state ----------
@@ -657,7 +666,6 @@ static const uint8_t kLibbyIconPng[] = {
     0x77, 0xDE, 0x78, 0xE3, 0x4D, 0xC6, 0xED, 0x1A, 0x75, 0xF9, 0x25, 0xBB, 0x04, 0x8A, 0x27, 0x9D,
     0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 };
-static std::wstring g_LibbyIconTempPath;
 
 // Classifies the SMTC session's origin so feature code can gate on session type
 // without re-parsing the AUMID string every frame.
@@ -685,7 +693,6 @@ struct MediaState {
     event_token playbackChangedToken{};
     event_token timelineChangedToken{};
     IRandomAccessStreamReference thumbnailRef{ nullptr };  // null = no art (Libby, etc.)
-    uint32_t thumbnailVersion = 0;                         // incremented each time art changes
     SessionSource source = SessionSource::Unknown;         // set at enumeration time
 };
 
@@ -695,11 +702,17 @@ static int g_ActiveSessionIndex = 0;
 static std::mutex g_MediaMutex;
 static GlobalSystemMediaTransportControlsSessionManager g_SessionManager{ nullptr };
 static event_token g_SessionsChangedToken{};
-static IAsyncOperation<GlobalSystemMediaTransportControlsSessionManager> g_PendingRequest{ nullptr };
 static std::atomic<int> g_AsyncTasks{ 0 };
-static std::atomic<HANDLE> g_GsmtcStartEvent{ nullptr };
+// Window callbacks can signal readiness during both startup and teardown.
+static std::mutex g_GsmtcStartMutex;
+static HANDLE g_GsmtcStartEvent = nullptr;
+
+static void SignalGsmtcStart() {
+    std::lock_guard<std::mutex> lock(g_GsmtcStartMutex);
+    if (g_GsmtcStartEvent) SetEvent(g_GsmtcStartEvent);
+}
+
 static HANDLE g_GsmtcThread = nullptr;
-static DWORD g_GsmtcThreadId = 0;
 
 // ---------- XAML injection state ----------
 constexpr std::wstring_view kWidgetRootName = L"TaskbarMediaWidgetRoot";
@@ -734,8 +747,9 @@ static Storyboard           g_TextFadeStoryboard{ nullptr };
 static Storyboard           g_WidgetFadeStoryboard{ nullptr };
 static bool                 g_WidgetFadeTargetVisible = false;
 static winrt::event_token   g_TitleSizeChangedToken{};
+static std::atomic<bool> g_FullscreenHidden{ false };
 static HANDLE g_PollThread = nullptr;
-static HANDLE g_PollStop = nullptr;
+static HANDLE g_WorkerStop = nullptr;
 static std::thread g_PollForDllThread;
 static std::thread g_InitialScanThread;
 static std::atomic<HWND> g_hTaskbarWnd{ nullptr };
@@ -750,12 +764,10 @@ static ULONGLONG            g_ProgressLastTickMs = 0;
 #define WM_FLYOUT_HIDE_DELAYED (WM_APP + 21)  // start 300ms hide timer
 #define WM_FLYOUT_HIDE_NOW     (WM_APP + 22)  // cancel timer, hide immediately
 #define WM_FLYOUT_UPDATE       (WM_APP + 23)  // invalidate content (title/artist changed)
-#define WM_FLYOUT_QUIT         (WM_APP + 24)  // destroy HWND and exit thread message loop
 #define WM_FLYOUT_SETTINGS     (WM_APP + 25)  // re-apply alpha after settings change
 
 static std::atomic<HWND> g_FlyoutHwnd{ nullptr };
 static HANDLE g_FlyoutThread   = nullptr;
-static DWORD  g_FlyoutThreadId = 0;
 
 // Flyout content strings — written on the XAML UI thread, read on the flyout thread.
 static std::mutex   g_FlyoutContentMutex;
@@ -796,7 +808,6 @@ static bool SlotHasVtablePointer(void* candidate) {
 static FrameworkElement GetFrameworkElementFromNative(void* pThis) {
     auto trySlot = [&](int slot) -> FrameworkElement {
         void* candidate = static_cast<char*>(pThis) + slot * sizeof(void*);
-        void* vtable    = *reinterpret_cast<void**>(candidate);
         if (!SlotHasVtablePointer(candidate)) {
             return nullptr;
         }
@@ -877,9 +888,9 @@ static void StartMarqueeIfNeeded(Canvas titleCanvas, TextBlock titleTb);
 // Recompute the widget's margin based on the current position mode.
 // Right: tracks tray width so the widget stays adjacent to the system tray.
 // Left/Center: a fixed margin from the respective edge (no tray dependency).
-// Called at inject time, on tray resize (Right mode only matters, but harmless
-// for other modes), and whenever settings change.
+// Called at injection, on tray resize in Right mode, and when settings change.
 static void UpdateWidgetMargin() {
+    const auto settings = GetSettings();
     Grid widget{ nullptr };
     FrameworkElement tray{ nullptr };
     {
@@ -889,8 +900,8 @@ static void UpdateWidgetMargin() {
     }
     if (!widget) return;
 
-    double gap = (double)g_Settings.offsetX;
-    if (g_Settings.widgetPosition == WidgetPosition::Right) {
+    double gap = (double)settings.offsetX;
+    if (settings.widgetPosition == WidgetPosition::Right) {
         double trayWidth = tray ? tray.ActualWidth() : 0.0;
         double margin    = trayWidth + gap;
         widget.Margin(ThicknessHelper::FromLengths(0, 0, margin, 0));
@@ -1221,22 +1232,23 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_FLYOUT_SHOW: {
+        const auto settings = GetSettings();
         KillTimer(hwnd, 1);
         HWND tbar = g_hTaskbarWnd.load();
         if (!tbar) return 0;
         RECT tr; GetWindowRect(tbar, &tr);
         int dpi       = GetDpiForWindow(hwnd);
-        int widgetWPx = MulDiv(g_Settings.panelWidth, dpi, 96);
+        int widgetWPx = MulDiv(settings.panelWidth, dpi, 96);
         int flyoutH   = MulDiv(kFlyoutHDIPs,          dpi, 96);
         int taskbarW  = tr.right - tr.left;
         int x;
-        switch (g_Settings.widgetPosition) {
+        switch (settings.widgetPosition) {
         case WidgetPosition::Left:
-            x = tr.left + MulDiv(g_Settings.offsetX, dpi, 96);
+            x = tr.left + MulDiv(settings.offsetX, dpi, 96);
             break;
         case WidgetPosition::Center:
             x = tr.left + (taskbarW - widgetWPx) / 2
-                        + MulDiv(g_Settings.offsetX, dpi, 96);
+                        + MulDiv(settings.offsetX, dpi, 96);
             break;
         default: // Right
             x = tr.right - MulDiv(g_FlyoutMarginDIPs.load(), dpi, 96) - widgetWPx;
@@ -1260,18 +1272,28 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_FLYOUT_SETTINGS:
         SetLayeredWindowAttributes(hwnd, 0,
-            g_Settings.flyoutTransparent ? 235 : 255, LWA_ALPHA);
-        return 0;
-    case WM_FLYOUT_QUIT:
-        KillTimer(hwnd, 1);
-        DestroyWindow(hwnd);
-        PostQuitMessage(0);
+            GetSettings().flyoutTransparent ? 235 : 255, LWA_ALPHA);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static DWORD WINAPI FlyoutThreadProc(LPVOID readyEvent) {
+// A manual-reset event also wakes a worker which has not created its queue yet.
+static bool DispatchWorkerMessage(DWORD timeout = INFINITE) {
+    DWORD result = MsgWaitForMultipleObjectsEx(1, &g_WorkerStop, timeout, QS_ALLINPUT,
+                                                MWMO_INPUTAVAILABLE);
+    if (result == WAIT_TIMEOUT) return true;
+    if (result != WAIT_OBJECT_0 + 1) return false;
+    MSG msg;
+    if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) return false;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return true;
+}
+
+static DWORD WINAPI FlyoutThreadProc(LPVOID) {
     static const wchar_t kClass[] = L"NativeTaskbarMediaFlyout";
     WNDCLASSEXW wc = {};
     wc.cbSize        = sizeof(wc);
@@ -1280,7 +1302,7 @@ static DWORD WINAPI FlyoutThreadProc(LPVOID readyEvent) {
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(NULL_BRUSH);
     wc.lpszClassName = kClass;
-    RegisterClassExW(&wc);
+    if (!RegisterClassExW(&wc)) return 0;
 
     g_FlyoutHwnd.store(CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
@@ -1290,29 +1312,24 @@ static DWORD WINAPI FlyoutThreadProc(LPVOID readyEvent) {
 
     if (HWND fly = g_FlyoutHwnd.load()) {
         SetLayeredWindowAttributes(fly, 0,
-            g_Settings.flyoutTransparent ? 235 : 255, LWA_ALPHA);
+            GetSettings().flyoutTransparent ? 235 : 255, LWA_ALPHA);
+        while (DispatchWorkerMessage()) {}
+        g_FlyoutHwnd.store(nullptr);
+        DestroyWindow(fly);
     }
-
-    SetEvent((HANDLE)readyEvent);  // signal that HWND is ready (or creation failed)
-
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    g_FlyoutHwnd.store(nullptr);
     UnregisterClassW(kClass, GetModuleHandleW(nullptr));
     return 0;
 }
 
 // ---------- Widget construction ----------
 static Grid BuildWidget() {
+    const auto settings = GetSettings();
     Grid root;
     root.Name(kWidgetRootName);
-    root.Width((double)g_Settings.panelWidth);
+    root.Width((double)settings.panelWidth);
     root.HorizontalAlignment(
-        g_Settings.widgetPosition == WidgetPosition::Left   ? HorizontalAlignment::Left   :
-        g_Settings.widgetPosition == WidgetPosition::Center ? HorizontalAlignment::Center :
+        settings.widgetPosition == WidgetPosition::Left   ? HorizontalAlignment::Left   :
+        settings.widgetPosition == WidgetPosition::Center ? HorizontalAlignment::Center :
                                                               HorizontalAlignment::Right);
     root.VerticalAlignment(VerticalAlignment::Stretch);
     // Background (Acrylic) is applied on first call to ApplyStateToWidget().
@@ -1341,8 +1358,8 @@ static Grid BuildWidget() {
     // Hidden until art is loaded; size matches panel height for a flush square.
     Image albumArt;
     albumArt.Name(kAlbumArtName);
-    albumArt.Width((double)g_Settings.panelHeight);
-    albumArt.Height((double)g_Settings.panelHeight);
+    albumArt.Width((double)settings.panelHeight);
+    albumArt.Height((double)settings.panelHeight);
     albumArt.Stretch(Stretch::UniformToFill);          // crop to square; no letterbox
     albumArt.VerticalAlignment(VerticalAlignment::Stretch);
     albumArt.Margin(ThicknessHelper::FromLengths(0, 0, 6, 0));  // 6 px gap before text
@@ -1355,7 +1372,7 @@ static Grid BuildWidget() {
     sessionCount.Name(kSessionCountName);
     sessionCount.Text(L"");
     sessionCount.Foreground(MakeBrush(0xFF, 0xFF, 0xFF, 0xFF));
-    sessionCount.FontSize(std::max(8.0, (double)g_Settings.fontSize - 2.0));
+    sessionCount.FontSize(std::max(8.0, (double)settings.fontSize - 2.0));
     sessionCount.HorizontalAlignment(HorizontalAlignment::Right);
     sessionCount.VerticalAlignment(VerticalAlignment::Top);
     sessionCount.Margin(ThicknessHelper::FromLengths(0, 3, 6, 0));
@@ -1381,11 +1398,11 @@ static Grid BuildWidget() {
     titleCanvas.Name(kTitleCanvasName);
     titleCanvas.HorizontalAlignment(HorizontalAlignment::Stretch);
     titleCanvas.VerticalAlignment(VerticalAlignment::Center);
-    titleCanvas.Height((double)g_Settings.fontSize * 1.6);
+    titleCanvas.Height((double)settings.fontSize * 1.6);
 
     RectangleGeometry clipRect;
     clipRect.Rect(RectHelper::FromCoordinatesAndDimensions(
-        0, 0, 0, (float)(g_Settings.fontSize * 1.6)));
+        0, 0, 0, (float)(settings.fontSize * 1.6)));
     titleCanvas.Clip(clipRect);
 
     // Horizontal scroller — holds two copies of the title side by side.
@@ -1401,7 +1418,7 @@ static Grid BuildWidget() {
     TextBlock title;
     title.Name(kTitleName);
     title.Foreground(MakeBrush(0xFF, 0xFF, 0xFF, 0xFF));
-    title.FontSize((double)g_Settings.fontSize);
+    title.FontSize((double)settings.fontSize);
     title.TextTrimming(TextTrimming::None);
     title.TextWrapping(TextWrapping::NoWrap);
     title.MaxLines(1);
@@ -1414,7 +1431,7 @@ static Grid BuildWidget() {
     TextBlock title2;
     title2.Name(kTitleName2);
     title2.Foreground(MakeBrush(0xFF, 0xFF, 0xFF, 0xFF));
-    title2.FontSize((double)g_Settings.fontSize);
+    title2.FontSize((double)settings.fontSize);
     title2.TextTrimming(TextTrimming::None);
     title2.TextWrapping(TextWrapping::NoWrap);
     title2.MaxLines(1);
@@ -1438,7 +1455,7 @@ static Grid BuildWidget() {
                 clip.Rect(RectHelper::FromCoordinatesAndDimensions(
                     0, 0, (float)e.NewSize().Width, r.Height));
             }
-            if (!g_Settings.marqueeScroll) return;
+            if (!GetSettings().marqueeScroll) return;
             auto cv = weakCanvas.get();
             auto tb = weakTitle.get();
             if (cv && tb) StartMarqueeIfNeeded(cv, tb);
@@ -1450,7 +1467,7 @@ static Grid BuildWidget() {
             auto cv = weakCanvas.get();
             auto tb = weakTitle.get();
             if (!cv || !tb) return;
-            if (g_Settings.marqueeScroll)
+            if (GetSettings().marqueeScroll)
                 StartMarqueeIfNeeded(cv, tb);
         }));
 
@@ -1459,7 +1476,7 @@ static Grid BuildWidget() {
     TextBlock artist;
     artist.Name(kArtistName);
     artist.Foreground(MakeBrush(0xB3, 0xFF, 0xFF, 0xFF));
-    artist.FontSize((double)g_Settings.fontSize);
+    artist.FontSize((double)settings.fontSize);
     artist.TextTrimming(TextTrimming::CharacterEllipsis);
     artist.TextWrapping(TextWrapping::NoWrap);
     artist.MaxLines(1);
@@ -1468,7 +1485,7 @@ static Grid BuildWidget() {
 
     TextBlock timestamp;
     timestamp.Name(kTimestampName);
-    timestamp.FontSize(std::max(8.0, (double)g_Settings.fontSize - 2.0));
+    timestamp.FontSize(std::max(8.0, (double)settings.fontSize - 2.0));
     timestamp.Foreground(MakeBrush(0xB3, 0xFF, 0xFF, 0xFF));
     timestamp.TextTrimming(TextTrimming::CharacterEllipsis);
     timestamp.TextWrapping(TextWrapping::NoWrap);
@@ -1613,9 +1630,7 @@ static Grid BuildWidget() {
                     session = g_MediaStates[g_ActiveSessionIndex].session;
             }
             if (session) {
-                [](GlobalSystemMediaTransportControlsSession s) -> winrt::fire_and_forget {
-                    try { co_await s.TryStopAsync(); } catch (...) {}
-                }(session);
+                try { session.TryStopAsync(); } WH_CATCH(L"MiddleClick/Stop")
             }
         }));
 
@@ -1846,8 +1861,94 @@ static void StartMarqueeIfNeeded(Canvas titleCanvas, TextBlock titleTb) {
     sb.Begin();
 }
 
+// All publishing happens on the XAML apartment that starts this coroutine.
+static winrt::fire_and_forget LoadArtworkAsync(weak_ref<Image> weakImage,
+                                              IRandomAccessStreamReference ref) {
+    ++g_AsyncTasks;
+    struct Guard { ~Guard() { --g_AsyncTasks; } } guard;
+    auto current = [&]() -> Image {
+        if (g_Unloading.load()) return nullptr;
+        auto image = weakImage.get();
+        return image && image.Tag() == ref ? image : nullptr;
+    };
+
+    try {
+        auto stream = co_await ref.OpenReadAsync();
+        if (!current() || stream.Size() > 32ULL * 1024 * 1024) co_return;
+        auto decoder = co_await BitmapDecoder::CreateAsync(stream);
+        if (!current()) co_return;
+        uint32_t w = decoder.PixelWidth();
+        uint32_t h = decoder.PixelHeight();
+        if (!w || !h || w > 16384 || h > 16384 || uint64_t(w) * h > 32ULL * 1024 * 1024)
+            co_return;
+
+        // Fit the larger edge to 512 physical pixels, including panoramic art.
+        constexpr uint32_t maxEdge = 512;
+        uint32_t divisor = std::max({maxEdge, w, h});
+        uint32_t width = std::max(1U, w * maxEdge / divisor);
+        uint32_t height = std::max(1U, h * maxEdge / divisor);
+        BitmapTransform transform;
+        transform.ScaledWidth(width);
+        transform.ScaledHeight(height);
+
+        auto pixelData = co_await decoder.GetPixelDataAsync(
+            BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, transform,
+            ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage);
+        if (!current()) co_return;
+        auto bytes = pixelData.DetachPixelData();
+        size_t byteCount = size_t(width) * height * 4;
+        if (bytes.size() != byteCount) co_return;
+
+        BitmapImage bitmap;
+        if (w >= h) bitmap.DecodePixelWidth(width);
+        else bitmap.DecodePixelHeight(height);
+        // Some providers do not implement CloneStream. The decoder and the
+        // widget consume this seekable stream sequentially.
+        stream.Seek(0);
+        co_await bitmap.SetSourceAsync(stream);
+        if (auto image = current()) {
+            image.Source(bitmap);
+            image.Visibility(Visibility::Visible);
+        } else co_return;
+
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = static_cast<LONG>(width);
+        info.bmiHeader.biHeight = -static_cast<LONG>(height);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP art = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!art) co_return;
+        if (!bits) {
+            DeleteObject(art);
+            co_return;
+        }
+        memcpy(bits, bytes.data(), byteCount);
+        {
+            std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
+            if (g_Unloading.load()) {
+                DeleteObject(art);
+                co_return;
+            }
+            if (g_FlyoutArtHBitmap) DeleteObject(g_FlyoutArtHBitmap);
+            g_FlyoutArtHBitmap = art;
+            g_FlyoutArtBmpW = width;
+            g_FlyoutArtBmpH = height;
+        }
+        if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_UPDATE, 0, 0);
+    } catch (...) {
+        // Allow another refresh to retry a transient provider or decoder error.
+        try {
+            if (auto image = current(); image && !image.Source()) image.Tag(nullptr);
+        } catch (...) {}
+    }
+}
+
 static void ApplyStateToWidget(Grid widget) {
-    if (!widget) return;
+    if (!widget || g_Unloading.load()) return;
+    const auto settings = GetSettings();
 
     int count = 0;
     int activeIdx = 0;
@@ -1856,7 +1957,6 @@ static void ApplyStateToWidget(Grid widget) {
     bool isPlaying = false;
     double playbackRate = 1.0;
     bool canSkipForward = false, canSkipBackward = false;
-    uint32_t thumbnailVersion = 0;
     IRandomAccessStreamReference thumbnailRef{ nullptr };
     int64_t positionMs = 0, durationMs = 0;
     bool isAudiobook = false;
@@ -1873,7 +1973,6 @@ static void ApplyStateToWidget(Grid widget) {
             playbackRate     = m.playbackRate;
             canSkipForward   = m.canSkipForward;
             canSkipBackward  = m.canSkipBackward;
-            thumbnailVersion = m.thumbnailVersion;
             thumbnailRef     = m.thumbnailRef;
             positionMs       = m.positionMs;
             durationMs       = m.durationMs;
@@ -1993,7 +2092,7 @@ static void ApplyStateToWidget(Grid widget) {
 
     // SC-UI-2: adaptive foreground follows Windows light/dark theme.
     // Light taskbar → near-black text; dark taskbar → white text.
-    bool lightBg = g_Settings.adaptiveTextColor && IsSystemLightTheme();
+    bool lightBg = settings.adaptiveTextColor && IsSystemLightTheme();
     uint8_t fgHi = lightBg ? 0x1A : 0xFF;
     if (titleTb)   titleTb.Foreground(MakeBrush(0xFF, fgHi, fgHi, fgHi));
     if (titleTb2)  titleTb2.Foreground(MakeBrush(0xFF, fgHi, fgHi, fgHi));
@@ -2026,104 +2125,20 @@ static void ApplyStateToWidget(Grid widget) {
         AutomationProperties::SetName(skipFwdBtn,
             isAudiobook ? L"Next chapter" : L"Skip forward");
 
-    // Album art: clear on no-media, else kick off async load
-    if (artEl) {
-        if (!hasMedia || !thumbnailRef) {
-            // No session / Libby / app with no thumbnail — collapse and clear.
-            artEl.Source(nullptr);
-            artEl.Visibility(Visibility::Collapsed);
-            // SC-FLY-1: clear flyout art bitmap when no thumbnail is available.
-            {
-                std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
-                if (g_FlyoutArtHBitmap) {
-                    DeleteObject(g_FlyoutArtHBitmap);
-                    g_FlyoutArtHBitmap = nullptr;
-                    g_FlyoutArtBmpW = g_FlyoutArtBmpH = 0;
-                }
-            }
-            if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_UPDATE, 0, 0);
-        } else {
-            // Art available — open stream async and decode into BitmapImage.
-            // This coroutine always starts on the UI dispatcher thread (called
-            // from ApplyStateToWidget which runs inside RunAsync). C++/WinRT's
-            // apartment_aware_awaiter resumes both co_awaits on the same UI
-            // thread STA, so BitmapImage (which requires the UI thread) is
-            // always created in the correct apartment — no extra RunAsync needed.
-            auto weakArt  = make_weak(artEl);
-            auto ref      = thumbnailRef;
-            auto version  = thumbnailVersion;
-            [](weak_ref<Image> weakEl,
-               IRandomAccessStreamReference ref,
-               uint32_t version) -> winrt::fire_and_forget {
-                g_AsyncTasks++;
-                struct Guard { ~Guard() { g_AsyncTasks--; } } g;
-                (void)version;  // reserved for future stale-load detection
-
-                try {
-                    auto stream = co_await ref.OpenReadAsync();
-                    if (g_Unloading.load()) co_return;
-
-                    BitmapImage bitmap;
-                    co_await bitmap.SetSourceAsync(stream);
-                    if (g_Unloading.load()) co_return;
-
-                    auto el = weakEl.get();
-                    if (!el) co_return;
-                    el.Source(bitmap);
-                    el.Visibility(Visibility::Visible);
-
-                    // SC-FLY-1: decode art to HBITMAP for the flyout panel.
-                    // Uses GetPixelDataAsync/DetachPixelData — avoids IMemoryBufferByteAccess
-                    // COM QI which fails in the taskbar's WinRT context.
-                    try {
-                        auto streamF = co_await ref.OpenReadAsync();
-                        if (g_Unloading.load()) co_return;
-                        auto decoder = co_await BitmapDecoder::CreateAsync(streamF);
-                        uint32_t bmpW = decoder.PixelWidth();
-                        uint32_t bmpH = decoder.PixelHeight();
-                        if (bmpW && bmpH) {
-                            auto pixelData = co_await decoder.GetPixelDataAsync(
-                                BitmapPixelFormat::Bgra8,
-                                BitmapAlphaMode::Ignore,
-                                BitmapTransform{},
-                                ExifOrientationMode::IgnoreExifOrientation,
-                                ColorManagementMode::DoNotColorManage);
-                            if (g_Unloading.load()) co_return;
-                            auto bytes = pixelData.DetachPixelData();
-                            uint32_t stride = bmpW * 4;
-                            if (bytes.size() >= stride * bmpH) {
-                                BITMAPINFOHEADER bmi = {};
-                                bmi.biSize        = sizeof(bmi);
-                                bmi.biWidth       = (LONG)bmpW;
-                                bmi.biHeight      = -(LONG)bmpH;
-                                bmi.biPlanes      = 1;
-                                bmi.biBitCount    = 32;
-                                bmi.biCompression = BI_RGB;
-                                HDC screenDC = GetDC(nullptr);
-                                void* bits = nullptr;
-                                HBITMAP hbm = CreateDIBSection(screenDC,
-                                    reinterpret_cast<BITMAPINFO*>(&bmi),
-                                    DIB_RGB_COLORS, &bits, nullptr, 0);
-                                ReleaseDC(nullptr, screenDC);
-                                if (hbm && bits) {
-                                    memcpy(bits, bytes.data(), stride * bmpH);
-                                    HBITMAP old = nullptr;
-                                    {
-                                        std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
-                                        old = g_FlyoutArtHBitmap;
-                                        g_FlyoutArtHBitmap = hbm;
-                                        g_FlyoutArtBmpW    = (int)bmpW;
-                                        g_FlyoutArtBmpH    = (int)bmpH;
-                                    }
-                                    if (old) DeleteObject(old);
-                                    if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_UPDATE, 0, 0);
-                                }
-                            }
-                        }
-                    } WH_CATCH(L"ApplyStateToWidget/FlyoutArt")
-                } WH_CATCH(L"ApplyStateToWidget/LoadArt")
-            }(weakArt, ref, version);
+    // The Image owns its current request. Timeline refreshes reuse it, and a
+    // late completion can only publish while the same request is still selected.
+    if (artEl && artEl.Tag() != thumbnailRef) {
+        artEl.Tag(thumbnailRef);
+        artEl.Source(nullptr);
+        artEl.Visibility(Visibility::Collapsed);
+        {
+            std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
+            if (g_FlyoutArtHBitmap) DeleteObject(g_FlyoutArtHBitmap);
+            g_FlyoutArtHBitmap = nullptr;
+            g_FlyoutArtBmpW = g_FlyoutArtBmpH = 0;
         }
+        if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_UPDATE, 0, 0);
+        if (thumbnailRef) LoadArtworkAsync(make_weak(artEl), thumbnailRef);
     }
 
     // Apply system-integrated Acrylic background (only once; brush persists across updates).
@@ -2144,7 +2159,7 @@ static void ApplyStateToWidget(Grid widget) {
 
     // SC-KV-4: progress bar (Rectangle fill, width driven by position ratio)
     if (auto track = FindByName<Grid>(widget, kProgressTrackName)) {
-        bool show = g_Settings.showProgress && hasMedia && durationMs > 0;
+        bool show = settings.showProgress && hasMedia && durationMs > 0;
         track.Visibility(show ? Visibility::Visible : Visibility::Collapsed);
         track.Background(MakeBrush(0x33, fgHi, fgHi, fgHi));  // subtle rail
         if (show) {
@@ -2160,7 +2175,7 @@ static void ApplyStateToWidget(Grid widget) {
     }
 
     if (auto tsTb = FindByName<TextBlock>(widget, kTimestampName)) {
-        bool showTs = g_Settings.showProgress && hasMedia && durationMs > 0;
+        bool showTs = settings.showProgress && hasMedia && durationMs > 0;
         tsTb.Visibility(showTs ? Visibility::Visible : Visibility::Collapsed);
         if (showTs) {
             bool hasHours = durationMs >= 3'600'000LL;
@@ -2183,10 +2198,11 @@ static void ApplyStateToWidget(Grid widget) {
     }
 
     // SC-SP-4: fade widget in or out instead of snapping visibility.
-    SetWidgetVisible(widget, hasMedia);
+    SetWidgetVisible(widget, hasMedia && !g_FullscreenHidden.load());
 }
 
 static void RefreshWidgetUI() {
+    if (g_Unloading.load()) return;
     Grid widget{ nullptr };
     {
         std::lock_guard<std::mutex> g(g_WidgetMutex);
@@ -2218,7 +2234,7 @@ static void InjectWidgetInto(Grid rootGrid) {
         ApplyStateToWidget(existing);
         // Signal even on the "already present" path — the GSMTC thread waits
         // on this event and the widget is ready either way.
-        if (HANDLE ev = g_GsmtcStartEvent.load()) SetEvent(ev);
+        SignalGsmtcStart();
         return;
     }
 
@@ -2241,22 +2257,21 @@ static void InjectWidgetInto(Grid rootGrid) {
         std::lock_guard<std::mutex> g(g_WidgetMutex);
         g_WidgetRoot   = make_weak(widget);
         g_RootGrid     = make_weak(rootGrid);
-        g_SystemTray   = tray ? make_weak(tray) : weak_ref<FrameworkElement>{ nullptr };
-        // Detach old tray resize subscription if present.
-        if (tray && g_TrayResizeToken.value) {
-            try { tray.SizeChanged(g_TrayResizeToken); } catch (...) {}
+        if (g_TrayResizeToken.value) {
+            if (auto previousTray = g_SystemTray.get())
+                try { previousTray.SizeChanged(g_TrayResizeToken); } catch (...) {}
             g_TrayResizeToken = {};
         }
+        g_SystemTray = tray ? make_weak(tray) : weak_ref<FrameworkElement>{ nullptr };
     }
     g_hTaskbarWnd.store(FindWindowW(L"Shell_TrayWnd", nullptr));
 
-    // In Right mode the widget must stay adjacent to the system tray, so
-    // subscribe to tray resize to update the margin whenever icon count changes.
-    // Left and Center modes use a fixed offset unrelated to tray width.
-    if (tray && g_Settings.widgetPosition == WidgetPosition::Right) {
+    // Keep the subscription when changing position so switching back to Right
+    // mode tracks tray resizes without reinjecting the widget.
+    if (tray) {
         g_TrayResizeToken = tray.SizeChanged(
             [](IInspectable const&, SizeChangedEventArgs const&) {
-                UpdateWidgetMargin();
+                if (GetSettings().widgetPosition == WidgetPosition::Right) UpdateWidgetMargin();
             });
     }
 
@@ -2267,7 +2282,7 @@ static void InjectWidgetInto(Grid rootGrid) {
     });
     ApplyStateToWidget(widget);
 
-    if (HANDLE ev = g_GsmtcStartEvent.load()) SetEvent(ev);
+    SignalGsmtcStart();
 }
 
 static void ScheduleScanAsync(FrameworkElement startNode) {
@@ -2316,46 +2331,50 @@ static void RemoveWidget() {
     try {
         auto weakGrid  = make_weak(rootGrid);
         auto weakWidget = make_weak(widget);
-        rootGrid.Dispatcher().RunAsync(
-            Windows::UI::Core::CoreDispatcherPriority::Normal,
-            [weakGrid, weakWidget]() {
-                // All XAML cleanup must happen on the dispatcher thread.
-                StopMarquee();
-                StopProgressTimer();
-                if (g_TextFadeStoryboard) {
-                    try { g_TextFadeStoryboard.Stop(); } catch (...) {}
-                    g_TextFadeStoryboard = nullptr;
+        auto dispatcher = rootGrid.Dispatcher();
+        auto cleanup = [weakGrid, weakWidget]() {
+            // All XAML cleanup must happen on the dispatcher thread.
+            StopMarquee();
+            StopProgressTimer();
+            if (g_TextFadeStoryboard) {
+                try { g_TextFadeStoryboard.Stop(); } catch (...) {}
+                g_TextFadeStoryboard = nullptr;
+            }
+            if (g_WidgetFadeStoryboard) {
+                try { g_WidgetFadeStoryboard.Stop(); } catch (...) {}
+                g_WidgetFadeStoryboard = nullptr;
+            }
+            // Revoke SizeChanged token on the correct (UI) thread.
+            if (g_TitleSizeChangedToken.value) {
+                if (auto w = weakWidget.get()) {
+                    if (auto tb = FindByName<TextBlock>(w, kTitleName))
+                        tb.SizeChanged(g_TitleSizeChangedToken);
                 }
-                if (g_WidgetFadeStoryboard) {
-                    try { g_WidgetFadeStoryboard.Stop(); } catch (...) {}
-                    g_WidgetFadeStoryboard = nullptr;
+                g_TitleSizeChangedToken = {};
+            }
+            if (g_TrayResizeToken.value) {
+                if (auto tray = g_SystemTray.get())
+                    try { tray.SizeChanged(g_TrayResizeToken); } catch (...) {}
+                g_TrayResizeToken = {};
+            }
+            if (HWND fly = g_FlyoutHwnd.load())
+                PostMessageW(fly, WM_FLYOUT_HIDE_NOW, 0, 0);
+            auto g = weakGrid.get();
+            if (!g) return;
+            auto children = g.Children();
+            for (int i = (int)children.Size() - 1; i >= 0; --i) {
+                auto el = children.GetAt(i).try_as<FrameworkElement>();
+                if (el && std::wstring(el.Name()) == kWidgetRootName) {
+                    children.RemoveAt(i);
                 }
-                // Revoke SizeChanged token on the correct (UI) thread.
-                if (g_TitleSizeChangedToken.value) {
-                    if (auto w = weakWidget.get()) {
-                        if (auto tb = FindByName<TextBlock>(w, kTitleName))
-                            tb.SizeChanged(g_TitleSizeChangedToken);
-                    }
-                    g_TitleSizeChangedToken = {};
-                }
-                if (g_TrayResizeToken.value) {
-                    if (auto tray = g_SystemTray.get())
-                        try { tray.SizeChanged(g_TrayResizeToken); } catch (...) {}
-                    g_TrayResizeToken = {};
-                }
-                if (HWND fly = g_FlyoutHwnd.load())
-                    PostMessageW(fly, WM_FLYOUT_HIDE_NOW, 0, 0);
-                auto g = weakGrid.get();
-                if (!g) return;
-                auto children = g.Children();
-                for (int i = (int)children.Size() - 1; i >= 0; --i) {
-                    auto el = children.GetAt(i).try_as<FrameworkElement>();
-                    if (el && std::wstring(el.Name()) == kWidgetRootName) {
-                        children.RemoveAt(i);
-                    }
-                }
-            });
-    } catch (...) {}
+            }
+        };
+        if (dispatcher.HasThreadAccess()) {
+            cleanup();
+        } else {
+            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, cleanup).get();
+        }
+    } WH_CATCH(L"RemoveWidget")
 }
 
 // ---------- GSMTC ----------
@@ -2403,12 +2422,14 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
     GlobalSystemMediaTransportControlsSession session{ nullptr };
     SessionSource source = SessionSource::Unknown;
     std::wstring sessionId;
+    IRandomAccessStreamReference previousThumb{ nullptr };
     {
         std::lock_guard<std::mutex> lk(g_MediaMutex);
         if (g_Unloading.load() || idx < 0 || idx >= g_MediaStateCount) co_return;
         session   = g_MediaStates[idx].session;
         source    = g_MediaStates[idx].source;
         sessionId = g_MediaStates[idx].sessionId;
+        previousThumb = g_MediaStates[idx].thumbnailRef;
     }
     if (!session) co_return;
 
@@ -2421,7 +2442,7 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
     bool playing = false;
     double playbackRate = 1.0;
     bool canSkipForward = false, canSkipBackward = false;
-    IRandomAccessStreamReference newThumbRef{ nullptr };
+    IRandomAccessStreamReference newThumbRef = isLibby ? previousThumb : nullptr;
     int64_t posMs = 0, durMs = 0;
     try {
         auto props = co_await session.TryGetMediaPropertiesAsync();
@@ -2472,12 +2493,18 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
             if (props && !isLibby) newThumbRef = props.Thumbnail();
         } WH_CATCH(L"UpdateOneSessionAsync/Thumbnail")
 
-        // For Libby, override the SMTC thumbnail (Chrome's own icon) with the
-        // embedded Libby icon written to a temp file on init.
-        if (isLibby && !g_LibbyIconTempPath.empty()) {
+        if (isLibby) {
             try {
-                auto file = co_await StorageFile::GetFileFromPathAsync(g_LibbyIconTempPath);
-                newThumbRef = RandomAccessStreamReference::CreateFromFile(file);
+                if (!newThumbRef) {
+                    InMemoryRandomAccessStream stream;
+                    DataWriter writer(stream);
+                    writer.WriteBytes(kLibbyIconPng);
+                    if (co_await writer.StoreAsync() == sizeof(kLibbyIconPng)) {
+                        writer.DetachStream();
+                        stream.Seek(0);
+                        newThumbRef = RandomAccessStreamReference::CreateFromStream(stream);
+                    }
+                }
             } WH_CATCH(L"UpdateOneSessionAsync/LibbyIcon")
         }
         auto pb = session.GetPlaybackInfo();
@@ -2530,7 +2557,7 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
             && m.canSkipForward == canSkipForward
             && m.canSkipBackward == canSkipBackward
             && m.isAudiobook == isAb
-            && m.positionFormatted == posFmt) co_return;
+            && m.thumbnailRef == newThumbRef && m.positionFormatted == posFmt) co_return;
         m.title          = title;
         m.artist         = artist;
         m.isPlaying      = playing;
@@ -2540,12 +2567,7 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
         m.isAudiobook        = isAb;
         m.positionFormatted  = posFmt;
 
-        // Thumbnail: bump version whenever art identity changes (COM pointer comparison).
-        bool artChanged = (m.thumbnailRef != newThumbRef);
-        if (artChanged) {
-            m.thumbnailRef    = newThumbRef;
-            m.thumbnailVersion++;
-        }
+        m.thumbnailRef = newThumbRef;
     }
     RefreshWidgetUI();
 }
@@ -2572,10 +2594,14 @@ static SessionCleanupData DetachSessionLocked(int idx) {
 static void PerformSessionCleanup(const SessionCleanupData& cleanup) {
     if (!cleanup.session) return;
     try {
-        if (cleanup.propsChangedToken.value)    cleanup.session.MediaPropertiesChanged(cleanup.propsChangedToken);
+        if (cleanup.propsChangedToken.value) cleanup.session.MediaPropertiesChanged(cleanup.propsChangedToken);
+    } WH_CATCH(L"Cleanup/MediaPropertiesChanged")
+    try {
         if (cleanup.playbackChangedToken.value) cleanup.session.PlaybackInfoChanged(cleanup.playbackChangedToken);
+    } WH_CATCH(L"Cleanup/PlaybackInfoChanged")
+    try {
         if (cleanup.timelineChangedToken.value) cleanup.session.TimelinePropertiesChanged(cleanup.timelineChangedToken);
-    } catch (...) {}
+    } WH_CATCH(L"Cleanup/TimelinePropertiesChanged")
 }
 
 static void DoEnumerateAndRefresh() {
@@ -2648,82 +2674,37 @@ static void DoEnumerateAndRefresh() {
 static DWORD WINAPI GsmtcThreadFunc(LPVOID) {
     // Guard against the narrow race where the thread is created just as uninit begins.
     if (g_Unloading.load()) return 0;
-    bool staOk = false;
     try {
         init_apartment(apartment_type::single_threaded);
-        staOk = true;
-    } WH_CATCH(L"GsmtcThread/STA")
-    if (!staOk) return 0;
+        struct ApartmentGuard { ~ApartmentGuard() { uninit_apartment(); } } apartment;
 
-    if (HANDLE ev = g_GsmtcStartEvent.load()) WaitForSingleObject(ev, INFINITE);
+        HANDLE events[] = {g_WorkerStop, g_GsmtcStartEvent};
+        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+            return 0;
 
-    if (g_Unloading.load()) return 0;
-
-    IAsyncOperation<GlobalSystemMediaTransportControlsSessionManager> req{ nullptr };
-    try {
-        req = GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
-    } catch (winrt::hresult_error const& e) {
-        Wh_Log(L"[gsmtc] thread: RequestAsync() threw hr=0x%08X %s", (unsigned)e.code(), e.message().c_str());
-        return 0;
-    } catch (...) {
-        Wh_Log(L"[gsmtc] thread: RequestAsync() threw unknown exception");
-        return 0;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(g_MediaMutex);
-        if (g_Unloading.load()) { req.Cancel(); return 0; }
-        g_PendingRequest = req;
-    }
-
-    req.Completed([req](IAsyncOperation<GlobalSystemMediaTransportControlsSessionManager> const&,
-                        AsyncStatus status) {
+        auto request = GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
+        // Keep the STA responsive while obtaining the manager. The worker owns
+        // the request, so no late completion delegate can outlive this thread.
+        while (request.Status() == AsyncStatus::Started) {
+            if (!DispatchWorkerMessage(100)) {
+                request.Cancel();
+                return 0;
+            }
+        }
+        if (g_Unloading.load()) return 0;
+        auto manager = request.GetResults();
+        if (!manager) return 0;
         {
             std::lock_guard<std::mutex> lk(g_MediaMutex);
-            g_PendingRequest = nullptr;
-        }
-
-        if (status == AsyncStatus::Error) {
-            try {
-                req.GetResults();
-            } catch (winrt::hresult_error const& e) {
-                Wh_Log(L"[gsmtc] Completed: error hr=0x%08X %s", (unsigned)e.code(), e.message().c_str());
-            } catch (...) {}
-            return;
-        }
-        if (status != AsyncStatus::Completed || g_Unloading.load()) return;
-
-        GlobalSystemMediaTransportControlsSessionManager mgr{ nullptr };
-        try {
-            mgr = req.GetResults();
-        } catch (winrt::hresult_error const& e) {
-            Wh_Log(L"[gsmtc] GetResults threw hr=0x%08X %s", (unsigned)e.code(), e.message().c_str());
-            return;
-        } catch (...) {
-            Wh_Log(L"[gsmtc] GetResults threw unknown exception");
-            return;
-        }
-        if (!mgr) { Wh_Log(L"[gsmtc] manager is null after completion"); return; }
-
-        {
-            std::lock_guard<std::mutex> lk(g_MediaMutex);
-            if (g_Unloading.load()) return;
-            g_SessionManager = mgr;
+            g_SessionManager = manager;
         }
         try {
-            g_SessionsChangedToken = g_SessionManager.SessionsChanged(
+            g_SessionsChangedToken = manager.SessionsChanged(
                 [](auto&&, auto&&) { DoEnumerateAndRefresh(); });
         } WH_CATCH(L"GsmtcThread/SessionsChanged")
-
         DoEnumerateAndRefresh();
-    });
-
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (msg.message == WM_QUIT) break;
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+        while (DispatchWorkerMessage()) {}
+    } WH_CATCH(L"GsmtcThread")
     return 0;
 }
 
@@ -2764,56 +2745,28 @@ static bool IsForegroundWindowFullscreen(HMONITOR hTaskbarMon) {
 }
 
 static DWORD WINAPI FullscreenPollThread(LPVOID) {
-    bool lastHide = false;
-    while (WaitForSingleObject(g_PollStop, 1000) == WAIT_TIMEOUT) {
-        if (!g_Settings.hideFullscreen) continue;
-        HWND hTaskbar = g_hTaskbarWnd.load();
-        HMONITOR hTaskbarMon = hTaskbar
-            ? MonitorFromWindow(hTaskbar, MONITOR_DEFAULTTONEAREST)
-            : nullptr;
-        QUERY_USER_NOTIFICATION_STATE state{};
-        if (FAILED(SHQueryUserNotificationState(&state))) continue;
-        // QUNS_BUSY is intentionally excluded — it fires during lock screen,
-        // display wake transitions, and dialogs. Only hide for genuine
-        // fullscreen states where the taskbar itself would be hidden.
-        // QUNS_PRESENTATION_MODE is a global system-wide state (no per-monitor
-        // info available), so it always triggers hide. QUNS_RUNNING_D3D_FULL_SCREEN
-        // is gated by monitor: only hide if the D3D app is on the taskbar's monitor.
-        bool hide = !IsTaskbarEffectivelyVisible(hTaskbar)
-                 || (state == QUNS_PRESENTATION_MODE)
-                 || IsForegroundWindowFullscreen(hTaskbarMon);
-
-        // Only dispatch when the hide state actually changes. Calling
-        // ApplyStateToWidget every second on an idle widget races with in-flight
-        // fade storyboards and causes intermittent flicker. GSMTC events keep the
-        // widget content current; the poll only needs to react to transitions.
-        if (hide == lastHide) continue;
-        lastHide = hide;
-
-        Grid widget{ nullptr };
-        {
-            std::lock_guard<std::mutex> g(g_WidgetMutex);
-            widget = g_WidgetRoot.get();
+    while (WaitForSingleObject(g_WorkerStop, 1000) == WAIT_TIMEOUT) {
+        bool hide = false;
+        if (GetSettings().hideFullscreen) {
+            HWND hTaskbar = g_hTaskbarWnd.load();
+            HMONITOR hTaskbarMon = hTaskbar
+                ? MonitorFromWindow(hTaskbar, MONITOR_DEFAULTTONEAREST)
+                : nullptr;
+            QUERY_USER_NOTIFICATION_STATE state{};
+            if (FAILED(SHQueryUserNotificationState(&state))) continue;
+            // QUNS_BUSY is intentionally excluded — it fires during lock screen,
+            // display wake transitions, and dialogs. Only hide for genuine
+            // fullscreen states where the taskbar itself would be hidden.
+            // QUNS_PRESENTATION_MODE is a global system-wide state (no per-monitor
+            // info available), so it always triggers hide. QUNS_RUNNING_D3D_FULL_SCREEN
+            // is gated by monitor: only hide if the D3D app is on the taskbar's monitor.
+            hide = !IsTaskbarEffectivelyVisible(hTaskbar)
+                     || (state == QUNS_PRESENTATION_MODE)
+                     || IsForegroundWindowFullscreen(hTaskbarMon);
         }
-        if (!widget) continue;
-        try {
-            auto weak = make_weak(widget);
-            widget.Dispatcher().RunAsync(
-                Windows::UI::Core::CoreDispatcherPriority::Low,
-                [weak, hide]() {
-                    if (auto w = weak.get()) {
-                        if (hide) {
-                            // SC-SP-4: fade out instead of snap-collapse.
-                            SetWidgetVisible(w, false);
-                        } else {
-                            // Transitioning back from fullscreen hide — do a full
-                            // state refresh so content reflects any changes that
-                            // occurred while the widget was hidden.
-                            ApplyStateToWidget(w);
-                        }
-                    }
-                });
-        } WH_CATCH(L"FullscreenPoll/dispatch")
+
+        // A later media update or widget insertion reads the same visibility state.
+        if (g_FullscreenHidden.exchange(hide) != hide) RefreshWidgetUI();
     }
     return 0;
 }
@@ -2879,8 +2832,27 @@ static void TriggerInitialScan() {
             hTray2 = FindWindowExW(nullptr, hTray2, L"Shell_SecondaryTrayWnd", nullptr);
         }
         // Signal the GSMTC thread only after the shell is ready.
-        if (HANDLE ev = g_GsmtcStartEvent.load()) SetEvent(ev);
+        if (hTray) SignalGsmtcStart();
     });
+}
+
+static void StartTaskbarWorkers() {
+    g_WorkerStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_WorkerStop) {
+        Wh_Log(L"Could not create worker stop event");
+        return;
+    }
+    g_FlyoutThread = CreateThread(nullptr, 0, FlyoutThreadProc, nullptr, 0, nullptr);
+    g_PollThread = CreateThread(nullptr, 0, FullscreenPollThread, nullptr, 0, nullptr);
+    {
+        std::lock_guard<std::mutex> lock(g_GsmtcStartMutex);
+        g_GsmtcStartEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    if (g_GsmtcStartEvent)
+        g_GsmtcThread = CreateThread(nullptr, 0, GsmtcThreadFunc, nullptr, 0, nullptr);
+    if (!g_FlyoutThread || !g_PollThread || !g_GsmtcThread)
+        Wh_Log(L"One or more taskbar workers could not start");
+    TriggerInitialScan();
 }
 
 // Polls for Taskbar.View.dll (or ExplorerExtensions.dll on older builds) every
@@ -2904,15 +2876,7 @@ static void PollForTaskbarViewDll() {
             Wh_ApplyHookOperations();
             // All deferred initialization: hooks are installed and XAML is confirmed
             // loaded, so it is safe to create threads that touch COM/WinRT state.
-            if (!g_Unloading.load()) {
-                g_PollStop   = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                g_PollThread = CreateThread(nullptr, 0, FullscreenPollThread, nullptr, 0, nullptr);
-                g_GsmtcStartEvent.store(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-                g_GsmtcThread = CreateThread(nullptr, 0, GsmtcThreadFunc, nullptr, 0, &g_GsmtcThreadId);
-            }
-            if (!g_Unloading.load()) {
-                TriggerInitialScan();
-            }
+            if (!g_Unloading.load()) StartTaskbarWorkers();
             break;
         }
     });
@@ -2922,46 +2886,15 @@ static void PollForTaskbarViewDll() {
 BOOL Wh_ModInit() {
     LoadSettings();
 
-    // Write the embedded Libby icon to a temp file so it can be opened as a
-    // StorageFile stream reference for the art pipeline (widget + flyout).
-    {
-        wchar_t tmp[MAX_PATH];
-        if (GetTempPathW(MAX_PATH, tmp)) {
-            std::wstring path = std::wstring(tmp) + L"wh_libby_icon.png";
-            HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hf != INVALID_HANDLE_VALUE) {
-                DWORD written = 0;
-                WriteFile(hf, kLibbyIconPng, sizeof(kLibbyIconPng), &written, nullptr);
-                CloseHandle(hf);
-                if (written == sizeof(kLibbyIconPng)) g_LibbyIconTempPath = path;
-            }
-        }
-    }
-
     HMODULE taskbarView = GetModuleHandleW(L"Taskbar.View.dll");
     if (!taskbarView) taskbarView = GetModuleHandleW(L"ExplorerExtensions.dll");
-
-    // Start flyout thread unconditionally; it waits for WM_FLYOUT_SHOW messages.
-    {
-        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        g_FlyoutThread = CreateThread(nullptr, 0, FlyoutThreadProc, ready, 0, &g_FlyoutThreadId);
-        if (g_FlyoutThread) WaitForSingleObject(ready, 2000);
-        CloseHandle(ready);
-    }
 
     if (taskbarView) {
         // Direct path: DLL already loaded. Initialize everything immediately.
         g_TaskbarViewDllLoaded = true;
         if (!HookTaskbarViewDllSymbols(taskbarView)) return FALSE;
 
-        g_PollStop   = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        g_PollThread = CreateThread(nullptr, 0, FullscreenPollThread, nullptr, 0, nullptr);
-
-        g_GsmtcStartEvent.store(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        g_GsmtcThread = CreateThread(nullptr, 0, GsmtcThreadFunc, nullptr, 0, &g_GsmtcThreadId);
-
-        TriggerInitialScan();
+        StartTaskbarWorkers();
     } else {
         // Cold-start path: DLL not yet loaded. Create exactly one poll thread and
         // return immediately. PollForTaskbarViewDll creates all other threads after
@@ -2973,39 +2906,35 @@ BOOL Wh_ModInit() {
     return TRUE;
 }
 
-void Wh_ModUninit() {
+void Wh_ModBeforeUninit() {
+    // Finish deferred hook installation before Windhawk starts removing hooks.
     g_Unloading = true;
     if (g_PollForDllThread.joinable()) g_PollForDllThread.join();
+}
+
+void Wh_ModUninit() {
+    g_Unloading = true;
     if (g_InitialScanThread.joinable()) g_InitialScanThread.join();
 
-    if (!g_LibbyIconTempPath.empty()) DeleteFileW(g_LibbyIconTempPath.c_str());
-
-    // Shut down the flyout window and its thread before any other teardown.
-    if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_QUIT, 0, 0);
-    if (g_FlyoutThread) {
-        WaitForSingleObject(g_FlyoutThread, 2000);
-        CloseHandle(g_FlyoutThread);
-        g_FlyoutThread = nullptr;
+    if (g_WorkerStop) SetEvent(g_WorkerStop);
+    for (HANDLE thread : {g_FlyoutThread, g_PollThread, g_GsmtcThread}) {
+        if (thread) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
     }
-    // Free flyout art bitmap (thread is already stopped so no lock needed).
-    if (g_FlyoutArtHBitmap) { DeleteObject(g_FlyoutArtHBitmap); g_FlyoutArtHBitmap = nullptr; }
-
-    if (g_PollStop) SetEvent(g_PollStop);
-    if (HANDLE ev = g_GsmtcStartEvent.load()) SetEvent(ev);
-    if (g_GsmtcThreadId) PostThreadMessageW(g_GsmtcThreadId, WM_QUIT, 0, 0);
-
-    if (g_PollThread) {
-        WaitForSingleObject(g_PollThread, 2000);
-        CloseHandle(g_PollThread);
-        g_PollThread = nullptr;
+    g_FlyoutThread = g_PollThread = g_GsmtcThread = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
+        if (g_FlyoutArtHBitmap) DeleteObject(g_FlyoutArtHBitmap);
+        g_FlyoutArtHBitmap = nullptr;
     }
-    if (g_GsmtcThread) {
-        WaitForSingleObject(g_GsmtcThread, 2000);
-        CloseHandle(g_GsmtcThread);
-        g_GsmtcThread = nullptr;
+    if (g_WorkerStop) { CloseHandle(g_WorkerStop); g_WorkerStop = nullptr; }
+    {
+        std::lock_guard<std::mutex> lock(g_GsmtcStartMutex);
+        if (g_GsmtcStartEvent) CloseHandle(g_GsmtcStartEvent);
+        g_GsmtcStartEvent = nullptr;
     }
-    if (g_PollStop) { CloseHandle(g_PollStop); g_PollStop = nullptr; }
-    if (HANDLE ev = g_GsmtcStartEvent.exchange(nullptr)) CloseHandle(ev);
 
     SessionCleanupData cleanupList[MAX_SESSIONS];
     int cleanupCount = 0;
@@ -3013,9 +2942,6 @@ void Wh_ModUninit() {
     event_token mgrToken{};
     {
         std::lock_guard<std::mutex> g(g_MediaMutex);
-        if (g_PendingRequest) {
-            try { g_PendingRequest.Cancel(); } catch (...) {}
-        }
         mgr = g_SessionManager;
         mgrToken = g_SessionsChangedToken;
         g_SessionsChangedToken = {};
@@ -3053,6 +2979,7 @@ void Wh_ModUninit() {
 
 void Wh_ModSettingsChanged() {
     LoadSettings();
+    const auto settings = GetSettings();
     if (HWND fly = g_FlyoutHwnd.load())
         PostMessageW(fly, WM_FLYOUT_SETTINGS, 0, 0);
     Grid widget{ nullptr };
@@ -3063,15 +2990,16 @@ void Wh_ModSettingsChanged() {
     if (!widget) return;
     try {
         auto weak = make_weak(widget);
-        int w = g_Settings.panelWidth, h = g_Settings.panelHeight;
-        double fs = g_Settings.fontSize;
+        int w = settings.panelWidth, h = settings.panelHeight;
+        double fs = settings.fontSize;
         HorizontalAlignment ha =
-            g_Settings.widgetPosition == WidgetPosition::Left   ? HorizontalAlignment::Left   :
-            g_Settings.widgetPosition == WidgetPosition::Center ? HorizontalAlignment::Center :
+            settings.widgetPosition == WidgetPosition::Left   ? HorizontalAlignment::Left   :
+            settings.widgetPosition == WidgetPosition::Center ? HorizontalAlignment::Center :
                                                                   HorizontalAlignment::Right;
         widget.Dispatcher().RunAsync(
             Windows::UI::Core::CoreDispatcherPriority::Normal,
             [weak, w, h, fs, ha]() {
+                if (g_Unloading.load()) return;
                 auto g = weak.get();
                 if (!g) return;
                 g.Width((double)w);

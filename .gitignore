@@ -27,6 +27,7 @@ ehthumbs.db
 
 # macOS
 .DS_Store
+._*
 
 # Editor temporaries
 *.swp
@@ -53,5 +54,13 @@ audit-reports/
 # Local tooling directories
 .serena/
 
-# macOS
-._*
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+id_rsa
+id_ed25519

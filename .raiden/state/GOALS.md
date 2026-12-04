@@ -16,7 +16,7 @@ Build a native XAML-injected Windhawk mod that adds a media controller to the Wi
 
 ## Post-v1.4.8 Candidates
 
-See `CURRENT_STATE.md` for the live ordered candidate list. Full synthesis at `fork-reports/synthesis-2026-05-19.md`.
+See `CURRENT_STATE.md` for the live ordered candidate list. Full synthesis in the [fork synthesis report](../../docs/fork-reports/synthesis-2026-05-19.md).
 
 **Shipped from synthesis:**
 - ~~SC-SP-1: Seek bar~~ — NOT WANTED

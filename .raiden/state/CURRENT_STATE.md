@@ -5,7 +5,7 @@ Current facts only. Dated history is in `WORK_LOG.md`; releases are git tags.
 ## Release
 
 - **v1.5.0**, released 2026-06-24: tag `v1.5.0` at `c07fbf3`. The mod is listed in the Windhawk mod catalog.
-- Source: the single file `native-taskbar-media-controller.wh.cpp` (D-6). `main` is the only branch.
+- Source: the single file `native-taskbar-media-controller.wh.cpp` (D-6). `main` is the release branch.
 
 ## What the mod does (v1.5.0)
 
@@ -16,7 +16,7 @@ Current facts only. Dated history is in `WORK_LOG.md`; releases are git tags.
 - Audiobook mode: sessions over an hour, or with chapter keywords, use the skip buttons for chapters and show the playback speed.
 - Display: marquee title, progress bar with timestamps and smooth interpolation, text crossfade, widget fade, Acrylic background only (D-3), adaptive text colour, fullscreen and auto-hide-taskbar hiding.
 - Position setting: Right, Left or Center, with `OffsetX`. Right mode follows the tray width live.
-- Teardown: every event token is revoked, the `InitialScan` and `PollForDll` threads are joined, and XAML work stays on the UI thread (D-7).
+- Hot unload is a known lifecycle risk in the released version. See OL-16 in `OPEN_LOOPS.md`.
 
 ## Known limits
 
@@ -31,4 +31,4 @@ Current facts only. Dated history is in `WORK_LOG.md`; releases are git tags.
 
 ## Open items
 
-None. See `OPEN_LOOPS.md`.
+The unreleased safety work and its verification gates are tracked under [Active](OPEN_LOOPS.md#active).

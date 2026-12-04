@@ -4,7 +4,7 @@
 
 **Status: v1.5.0**
 
-Inserts the widget directly into the taskbar's own XAML tree (`Grid#RootGrid` under `Taskbar.TaskbarFrame`). No separate window, no `SetLayeredWindowAttributes`, no GDI painting loop. The widget inherits correct z-ordering, auto-hide handling, and DPI scaling from the taskbar itself.
+Inserts the widget directly into the taskbar's own XAML tree (`Grid#RootGrid` under `Taskbar.TaskbarFrame`). The widget inherits the taskbar's z-ordering, auto-hide handling, and DPI scaling. The hover flyout uses its own Win32 window.
 
 ## Features
 

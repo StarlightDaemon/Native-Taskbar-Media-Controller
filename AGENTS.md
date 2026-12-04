@@ -4,7 +4,7 @@ A Windhawk mod (v1.5.0) that injects a native media controller into the Windows 
 
 ## Verifying changes
 
-There's no build script or test suite. The mod is compiled by Windhawk when it's loaded (Windhawk → Develop → Load mod from file).
+Windhawk compiles the mod when loaded. For an offline check, invoke the installed Windhawk Clang compiler against the source using its x86-64 compile flags, real Windhawk headers, the matching engine import library and the source's compiler options. Write the DLL outside the installed mod directories. The repo has no build script or test suite.
 - Loading, reloading or installing the mod changes the running taskbar, so it's the owner's step, not an agent's. Don't load or install it unless the owner asks.
 - Without loading, verify by careful review of `native-taskbar-media-controller.wh.cpp`: the mod metadata and settings blocks at the top, version strings kept in sync (the `@version` line, `README.md`, `.raiden/state/CURRENT_STATE.md`, `.raiden/state/GOALS.md`), and the teardown rules below.
 
@@ -30,7 +30,7 @@ This file and `.raiden/state/` are authoritative for this repo. Read in this ord
 2. The `## Active` section at the top of `.raiden/state/OPEN_LOOPS.md`: open, deferred and held items (statuses: `open`, `deferred`, `held: <who>`, `no-action`, `accepted`, `closed`).
 3. Only when needed: `DECISIONS.md`, `WORK_LOG.md` and `docs/audit-reports/` (history and evidence). `AUDIT_LOG.md`, `FORK_REVIEW_LOG.md` and the `last-*.md` files in `.raiden/state/` are gitignored, so they exist only in the main checkout.
 
-Current picture: nothing open. Every loop is closed; the next feature candidates are listed under Scope in `CURRENT_STATE.md`.
+Use the Active section of OPEN_LOOPS.md for current work and owner gates.
 
 Update `CURRENT_STATE.md` and `OPEN_LOOPS.md` when you finish or pause work. Keep one home per fact and link evidence; don't paste it in. Never renumber or reuse a loop or decision ID. Medium+ audit findings become loops.
 
