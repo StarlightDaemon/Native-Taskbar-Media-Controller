@@ -7,7 +7,7 @@
 // @github          https://github.com/StarlightDaemon/Native-Taskbar-Media-Controller
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -luser32 -lwindowsapp -lshell32 -lgdi32 -ldwmapi -DWINVER=0x0A00 -Wl,--undefined=__imp_FindWindowW -Wl,--undefined=__imp_FindWindowExW -Wl,--undefined=__imp_PostMessageW -Wl,--undefined=__imp_GetClientRect
+// @compilerOptions -mcx16 -lole32 -loleaut32 -lruntimeobject -luser32 -lwindowsapp -lshell32 -lgdi32 -ldwmapi -DWINVER=0x0A00 -Wl,--undefined=__imp_FindWindowW -Wl,--undefined=__imp_FindWindowExW -Wl,--undefined=__imp_PostMessageW -Wl,--undefined=__imp_GetClientRect
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -121,10 +121,15 @@ static const PROPERTYKEY kPKEY_AppUserModel_ID = {
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <list>
+#include <memory>
 #include <mutex>
+#include <vector>
 #include <string>
 #include <thread>
 
+// The x64 compiler option -mcx16 supplies the 16-byte atomic compare/exchange
+// used by C++/WinRT when it clears cached factories during DLL unload.
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -702,7 +707,7 @@ static int g_ActiveSessionIndex = 0;
 static std::mutex g_MediaMutex;
 static GlobalSystemMediaTransportControlsSessionManager g_SessionManager{ nullptr };
 static event_token g_SessionsChangedToken{};
-static std::atomic<int> g_AsyncTasks{ 0 };
+
 // Window callbacks can signal readiness during both startup and teardown.
 static std::mutex g_GsmtcStartMutex;
 static HANDLE g_GsmtcStartEvent = nullptr;
@@ -733,28 +738,52 @@ constexpr std::wstring_view kTaskbarFrameClass  = L"Taskbar.TaskbarFrame";
 constexpr std::wstring_view kRootGridName       = L"RootGrid";
 constexpr std::wstring_view kSystemTrayGridName = L"SystemTrayFrameGrid";
 
+using Windows::UI::Core::CoreDispatcher;
+using Windows::UI::Core::CoreDispatcherPriority;
+
+struct WidgetEvents {
+    UIElement::Tapped_revoker cycle;
+    FrameworkElement::SizeChanged_revoker canvasSize, titleSize, traySize;
+    Button::Click_revoker previous, play, next;
+    UIElement::DoubleTapped_revoker focus;
+    UIElement::PointerPressed_revoker stop;
+    UIElement::PointerEntered_revoker enter;
+    UIElement::PointerExited_revoker exit;
+    FrameworkElement::Loaded_revoker loaded;
+};
+
+struct WidgetBinding {
+    CoreDispatcher dispatcher{nullptr};
+    weak_ref<Grid> root, widget;
+    weak_ref<FrameworkElement> tray;
+    WidgetEvents events;
+    Storyboard marquee{nullptr}, textFade{nullptr}, widgetFade{nullptr};
+    Storyboard::Completed_revoker textCompleted, widgetCompleted;
+    bool fadeTargetVisible = false;
+    DispatcherTimer timer{nullptr};
+    DispatcherTimer::Tick_revoker tick;
+    ULONGLONG lastTickMs = 0;
+};
+using Binding = std::shared_ptr<WidgetBinding>;
 static std::mutex g_WidgetMutex;
-static weak_ref<Grid> g_WidgetRoot{ nullptr };
-static weak_ref<Grid> g_RootGrid{ nullptr };
-static weak_ref<FrameworkElement> g_SystemTray{ nullptr };
-static event_token g_TrayResizeToken{};
+static std::vector<Binding> g_Widgets;
+static Binding g_CurrentWidget;
+
+static Binding CurrentWidget() {
+    std::lock_guard lock(g_WidgetMutex);
+    return g_CurrentWidget;
+}
+
 static std::atomic<bool> g_ScanPending{ false };
 static std::atomic<bool> g_TaskbarViewDllLoaded{ false };
 static std::atomic<int> g_HookCallCounter{ 0 };
-static std::atomic<bool> g_Unloading{ false };
-static Storyboard           g_MarqueeStoryboard{ nullptr };
-static Storyboard           g_TextFadeStoryboard{ nullptr };
-static Storyboard           g_WidgetFadeStoryboard{ nullptr };
-static bool                 g_WidgetFadeTargetVisible = false;
-static winrt::event_token   g_TitleSizeChangedToken{};
+
 static std::atomic<bool> g_FullscreenHidden{ false };
 static HANDLE g_PollThread = nullptr;
 static HANDLE g_WorkerStop = nullptr;
 static std::thread g_PollForDllThread;
 static std::thread g_InitialScanThread;
 static std::atomic<HWND> g_hTaskbarWnd{ nullptr };
-static DispatcherTimer      g_ProgressTimer{ nullptr };
-static ULONGLONG            g_ProgressLastTickMs = 0;
 
 // ---------- SC-FLY-1: flyout HWND (Win32 WS_POPUP on dedicated thread) ----------
 // WUX Popup is non-functional in the taskbar XAML Island (probe confirmed: IsOpen=true
@@ -781,9 +810,106 @@ static HBITMAP    g_FlyoutArtHBitmap = nullptr;
 static int        g_FlyoutArtBmpW    = 0;
 static int        g_FlyoutArtBmpH    = 0;
 
-// Right-mode only: trayWidth + offsetX (DIPs). Written by UpdateWidgetMargin(),
+// Right-mode only: trayWidth + offsetX (DIPs). Written by UpdateWidgetMargin,
 // read by the flyout thread to compute the widget's left screen-X in Right mode.
 static std::atomic<int> g_FlyoutMarginDIPs{ 0 };
+
+// Each suspended coroutine is an IAsyncAction, whose C++/WinRT promise holds
+// the module lock. Register the *underlying* operation so unload can cancel it
+// without relying on cancellation of an outer coroutine to stop a provider.
+static std::atomic<bool> g_Unloading{false};
+static std::mutex g_PendingMutex;
+static std::list<IAsyncInfo> g_PendingOperations;
+static std::atomic<unsigned> g_DispatchJobs{0};
+static std::once_flag g_AcquireMta;
+static CO_MTA_USAGE_COOKIE g_CallbackMta = nullptr;
+
+template<typename T>
+struct PendingOperation {
+    T operation;
+    std::list<IAsyncInfo>::iterator entry;
+
+    explicit PendingOperation(T value) : operation(std::move(value)) {
+        auto info = operation.template as<IAsyncInfo>();
+        // Providers can deliver on implicit MTA pool threads after their own
+        // last explicit MTA worker exits. Keep COM available through rundown.
+        if (!g_Unloading) {
+            std::call_once(g_AcquireMta, [] { check_hresult(CoIncrementMTAUsage(&g_CallbackMta)); });
+        }
+        {
+            std::lock_guard lock(g_PendingMutex);
+            if (!g_Unloading) {
+                entry = g_PendingOperations.insert(g_PendingOperations.end(), info);
+                return;
+            }
+        }
+        info.Cancel();
+        throw hresult_canceled();
+    }
+    PendingOperation(PendingOperation const&) = delete;
+    ~PendingOperation() {
+        std::lock_guard lock(g_PendingMutex);
+        g_PendingOperations.erase(entry);
+    }
+};
+
+static void CancelPendingOperations() {
+    std::vector<IAsyncInfo> pending;
+    {
+        std::lock_guard lock(g_PendingMutex);
+        g_Unloading = true;
+        pending.assign(g_PendingOperations.begin(), g_PendingOperations.end());
+    }
+    // Cancel may synchronously complete and unregister the operation.
+    for (auto const& operation : pending) {
+        try { operation.Cancel(); } WH_CATCH(L"Unload/Cancel")
+    }
+}
+
+// Teardown can run on an STA. Continue dispatching messages while waiting
+// for apartment-bound continuations and preserve an outer loop's quit request.
+template<typename Done>
+static void PumpUntil(Done done) {
+    bool quit = false;
+    int exitCode = 0;
+    while (!done()) {
+        if (MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT,
+                                        MWMO_INPUTAVAILABLE) != WAIT_OBJECT_0) continue;
+        MSG msg{};
+        if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
+        if (msg.message == WM_QUIT) {
+            quit = true;
+            exitCode = static_cast<int>(msg.wParam);
+        } else {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (quit) PostQuitMessage(exitCode);
+}
+
+struct DispatchJob {
+    DispatchJob() { ++g_DispatchJobs; }
+    ~DispatchJob() { --g_DispatchJobs; }
+};
+
+template<typename Callback>
+static IAsyncAction QueueUi(CoreDispatcher dispatcher, CoreDispatcherPriority priority,
+                            Callback callback) {
+    std::shared_ptr<DispatchJob> job;
+    {
+        std::lock_guard lock(g_PendingMutex);
+        if (g_Unloading) co_return;
+        job = std::make_shared<DispatchJob>();
+    }
+    try {
+        auto action = dispatcher.RunAsync(priority, [job, callback = std::move(callback)] {
+            if (!g_Unloading) callback();
+        });
+        co_await PendingOperation(std::move(action)).operation;
+    } catch (hresult_canceled const&) {
+    } WH_CATCH(L"QueueUi")
+}
 
 // ---------- Helpers ----------
 // Cached vtable slot index — avoids rescanning every hook call once found.
@@ -883,21 +1009,16 @@ static SolidColorBrush MakeBrush(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
 
 // Forward
 static void RefreshWidgetUI();
-static void StartMarqueeIfNeeded(Canvas titleCanvas, TextBlock titleTb);
+static void StartMarqueeIfNeeded(Binding const& ui, Canvas titleCanvas, TextBlock titleTb);
 
 // Recompute the widget's margin based on the current position mode.
 // Right: tracks tray width so the widget stays adjacent to the system tray.
 // Left/Center: a fixed margin from the respective edge (no tray dependency).
 // Called at injection, on tray resize in Right mode, and when settings change.
-static void UpdateWidgetMargin() {
+static void UpdateWidgetMargin(Binding const& ui) {
     const auto settings = GetSettings();
-    Grid widget{ nullptr };
-    FrameworkElement tray{ nullptr };
-    {
-        std::lock_guard<std::mutex> g(g_WidgetMutex);
-        widget = g_WidgetRoot.get();
-        tray   = g_SystemTray.get();
-    }
+    auto widget = ui->widget.get();
+    auto tray = ui->tray.get();
     if (!widget) return;
 
     double gap = (double)settings.offsetX;
@@ -1322,7 +1443,7 @@ static DWORD WINAPI FlyoutThreadProc(LPVOID) {
 }
 
 // ---------- Widget construction ----------
-static Grid BuildWidget() {
+static Grid BuildWidget(Binding const& ui) {
     const auto settings = GetSettings();
     Grid root;
     root.Name(kWidgetRootName);
@@ -1332,13 +1453,13 @@ static Grid BuildWidget() {
         settings.widgetPosition == WidgetPosition::Center ? HorizontalAlignment::Center :
                                                               HorizontalAlignment::Right);
     root.VerticalAlignment(VerticalAlignment::Stretch);
-    // Background (Acrylic) is applied on first call to ApplyStateToWidget().
+    // The first media refresh applies the acrylic background.
     root.CornerRadius(CornerRadiusHelper::FromUniformRadius(8.0));
     Canvas::SetZIndex(root, 2);
     // Span all columns so right-alignment is relative to full taskbar width.
     Grid::SetColumnSpan(root, 9999);
     Grid::SetRowSpan(root, 9999);
-    // Margin is set dynamically via UpdateWidgetMargin() based on the position mode.
+    // Margin is set dynamically via UpdateWidgetMargin(ui) based on the position mode.
 
     Grid layout;
     layout.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -1378,11 +1499,13 @@ static Grid BuildWidget() {
     sessionCount.Margin(ThicknessHelper::FromLengths(0, 3, 6, 0));
     sessionCount.Visibility(Visibility::Collapsed);
     AutomationProperties::SetName(sessionCount, L"Cycle media session");
-    sessionCount.Tapped(TappedEventHandler(
+    ui->events.cycle = sessionCount.Tapped(auto_revoke, TappedEventHandler(
         [](IInspectable const&, TappedRoutedEventArgs const& e) {
-            std::lock_guard<std::mutex> g(g_MediaMutex);
-            if (g_MediaStateCount > 1) {
-                g_ActiveSessionIndex = (g_ActiveSessionIndex + 1) % g_MediaStateCount;
+            if (g_Unloading) return;
+            {
+                std::lock_guard lock(g_MediaMutex);
+                if (g_MediaStateCount > 1)
+                    g_ActiveSessionIndex = (g_ActiveSessionIndex + 1) % g_MediaStateCount;
             }
             e.Handled(true);
             RefreshWidgetUI();
@@ -1447,8 +1570,10 @@ static Grid BuildWidget() {
     // which may be after the TextBlock's first SizeChanged fires with canvasW==0.
     auto weakCanvas = make_weak(titleCanvas);
     auto weakTitle  = make_weak(title);
-    titleCanvas.SizeChanged(SizeChangedEventHandler(
-        [weakCanvas, weakTitle](IInspectable const& sender, SizeChangedEventArgs const& e) {
+    ui->events.canvasSize = titleCanvas.SizeChanged(auto_revoke, SizeChangedEventHandler(
+        [owner = std::weak_ptr(ui), weakCanvas, weakTitle](IInspectable const& sender, SizeChangedEventArgs const& e) {
+            auto ui = owner.lock();
+            if (!ui || g_Unloading) return;
             auto canvas = sender.as<Canvas>();
             if (auto clip = canvas.Clip().try_as<RectangleGeometry>()) {
                 auto r = clip.Rect();
@@ -1458,17 +1583,19 @@ static Grid BuildWidget() {
             if (!GetSettings().marqueeScroll) return;
             auto cv = weakCanvas.get();
             auto tb = weakTitle.get();
-            if (cv && tb) StartMarqueeIfNeeded(cv, tb);
+            if (cv && tb) StartMarqueeIfNeeded(ui, cv, tb);
         }));
 
     // SizeChanged on the TextBlock re-evaluates marquee when text changes width.
-    g_TitleSizeChangedToken = title.SizeChanged(SizeChangedEventHandler(
-        [weakCanvas, weakTitle](IInspectable const&, SizeChangedEventArgs const&) {
+    ui->events.titleSize = title.SizeChanged(auto_revoke, SizeChangedEventHandler(
+        [owner = std::weak_ptr(ui), weakCanvas, weakTitle](IInspectable const&, SizeChangedEventArgs const&) {
+            auto ui = owner.lock();
+            if (!ui || g_Unloading) return;
             auto cv = weakCanvas.get();
             auto tb = weakTitle.get();
             if (!cv || !tb) return;
             if (GetSettings().marqueeScroll)
-                StartMarqueeIfNeeded(cv, tb);
+                StartMarqueeIfNeeded(ui, cv, tb);
         }));
 
     textCol.Children().Append(titleCanvas);
@@ -1508,8 +1635,9 @@ static Grid BuildWidget() {
     skipBack.Margin(ThicknessHelper::FromLengths(8, 0, 2, 0));
     skipBack.VerticalAlignment(VerticalAlignment::Center);
     AutomationProperties::SetName(skipBack, L"Skip backward");
-    skipBack.Click(RoutedEventHandler(
+    ui->events.previous = skipBack.Click(auto_revoke, RoutedEventHandler(
         [](IInspectable const&, RoutedEventArgs const&) {
+            if (g_Unloading) return;
             GlobalSystemMediaTransportControlsSession s{ nullptr };
             {
                 std::lock_guard<std::mutex> g(g_MediaMutex);
@@ -1537,8 +1665,9 @@ static Grid BuildWidget() {
     playPause.Width(30.0); // fixed width prevents layout shift when toggling play/pause
     playPause.VerticalAlignment(VerticalAlignment::Center);
     AutomationProperties::SetName(playPause, L"Play or pause");
-    playPause.Click(RoutedEventHandler(
+    ui->events.play = playPause.Click(auto_revoke, RoutedEventHandler(
         [](IInspectable const&, RoutedEventArgs const&) {
+            if (g_Unloading) return;
             GlobalSystemMediaTransportControlsSession s{ nullptr };
             {
                 std::lock_guard<std::mutex> g(g_MediaMutex);
@@ -1565,8 +1694,9 @@ static Grid BuildWidget() {
     skipFwd.Margin(ThicknessHelper::FromLengths(2, 0, 0, 0));
     skipFwd.VerticalAlignment(VerticalAlignment::Center);
     AutomationProperties::SetName(skipFwd, L"Skip forward");
-    skipFwd.Click(RoutedEventHandler(
+    ui->events.next = skipFwd.Click(auto_revoke, RoutedEventHandler(
         [](IInspectable const&, RoutedEventArgs const&) {
+            if (g_Unloading) return;
             GlobalSystemMediaTransportControlsSession s{ nullptr };
             {
                 std::lock_guard<std::mutex> g(g_MediaMutex);
@@ -1604,8 +1734,9 @@ static Grid BuildWidget() {
 
     // SC-M-2: double-tap the widget to raise the source app to the foreground.
     // EnumWindows is synchronous but fast enough for a user gesture on the UI thread.
-    root.DoubleTapped(DoubleTappedEventHandler(
+    ui->events.focus = root.DoubleTapped(auto_revoke, DoubleTappedEventHandler(
         [](IInspectable const&, DoubleTappedRoutedEventArgs const& e) {
+            if (g_Unloading) return;
             std::wstring aumid;
             {
                 std::lock_guard<std::mutex> g(g_MediaMutex);
@@ -1617,8 +1748,9 @@ static Grid BuildWidget() {
         }));
 
     // SC-M-3: middle-click stops the active media session (TryStopAsync — closest public API to "close session").
-    root.PointerPressed(PointerEventHandler(
+    ui->events.stop = root.PointerPressed(auto_revoke, PointerEventHandler(
         [](IInspectable const&, PointerRoutedEventArgs const& e) {
+            if (g_Unloading) return;
             using Windows::UI::Input::PointerUpdateKind;
             if (e.GetCurrentPoint(nullptr).Properties().PointerUpdateKind()
                     != PointerUpdateKind::MiddleButtonPressed) return;
@@ -1636,8 +1768,9 @@ static Grid BuildWidget() {
 
     // SC-FLY-1: show flyout on hover, hide 300ms after cursor leaves.
     // Flyout is a Win32 WS_POPUP HWND on its own thread; cross-thread via PostMessageW.
-    root.PointerEntered(PointerEventHandler(
+    ui->events.enter = root.PointerEntered(auto_revoke, PointerEventHandler(
         [](IInspectable const&, PointerRoutedEventArgs const&) {
+            if (g_Unloading) return;
             std::wstring title, artist;
             {
                 std::lock_guard<std::mutex> mk(g_MediaMutex);
@@ -1653,8 +1786,9 @@ static Grid BuildWidget() {
             }
             if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_SHOW, 0, 0);
         }));
-    root.PointerExited(PointerEventHandler(
+    ui->events.exit = root.PointerExited(auto_revoke, PointerEventHandler(
         [](IInspectable const&, PointerRoutedEventArgs const&) {
+            if (g_Unloading) return;
             if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_HIDE_DELAYED, 0, 0);
         }));
 
@@ -1697,29 +1831,32 @@ static TimeSpan MakeTimeSpan(double seconds) {
     return TimeSpan{ static_cast<int64_t>(seconds * 10'000'000) };
 }
 
-static void StopMarquee() {
-    if (g_MarqueeStoryboard) {
-        try { g_MarqueeStoryboard.Stop(); } catch (...) {}
-        g_MarqueeStoryboard = nullptr;
+static void StopMarquee(Binding const& ui) {
+    if (ui->marquee) {
+        try { ui->marquee.Stop(); } catch (...) {}
+        ui->marquee = nullptr;
     }
 }
 
 // SC-HT-4: stop the interpolation timer (safe to call when already null).
-static void StopProgressTimer() {
-    if (g_ProgressTimer) {
-        try { g_ProgressTimer.Stop(); } catch (...) {}
-        g_ProgressTimer = nullptr;
+static void StopProgressTimer(Binding const& ui) {
+    ui->tick.revoke();
+    if (ui->timer) {
+        try { ui->timer.Stop(); } catch (...) {}
+        ui->timer = nullptr;
     }
 }
 
 // SC-HT-4: start a 500ms DispatcherTimer that advances the displayed
 // progress fill by elapsed wall-time between SMTC updates.
-static void StartProgressTimer(Grid widget) {
-    StopProgressTimer();
+static void StartProgressTimer(Binding const& ui, Grid widget) {
+    StopProgressTimer(ui);
     auto weakWidget = make_weak(widget);
     DispatcherTimer timer;
     timer.Interval(MakeTimeSpan(0.5));
-    timer.Tick([weakWidget](IInspectable const&, IInspectable const&) {
+    ui->tick = timer.Tick(auto_revoke, [owner = std::weak_ptr(ui), weakWidget](IInspectable const&, IInspectable const&) {
+        auto ui = owner.lock();
+        if (!ui || g_Unloading) return;
         // Read session state under mutex — brief critical section.
         int64_t posMs = 0, durMs = 0;
         bool playing = false;
@@ -1733,16 +1870,16 @@ static void StartProgressTimer(Grid widget) {
             }
         }
         if (!playing || durMs <= 0) {
-            StopProgressTimer();
+            StopProgressTimer(ui);
             return;
         }
         ULONGLONG now     = GetTickCount64();
-        ULONGLONG elapsed = now - g_ProgressLastTickMs;
-        g_ProgressLastTickMs = now;
+        ULONGLONG elapsed = now - ui->lastTickMs;
+        ui->lastTickMs = now;
         int64_t displayPos = std::min(posMs + (int64_t)elapsed, durMs);
 
         auto w = weakWidget.get();
-        if (!w) { StopProgressTimer(); return; }
+        if (!w) { StopProgressTimer(ui); return; }
 
         // Update fill width
         if (auto track = FindByName<Grid>(w, kProgressTrackName)) {
@@ -1759,24 +1896,25 @@ static void StartProgressTimer(Grid widget) {
             }
         }
     });
-    g_ProgressTimer = timer;
+    ui->timer = timer;
     timer.Start();
 }
 
 // SC-SP-4: fade the widget in (visible=true) or out (visible=false) over 0.2s.
 // Must only be called from the XAML dispatcher thread.
-static void SetWidgetVisible(UIElement el, bool visible) {
+static void SetWidgetVisible(Binding const& ui, UIElement el, bool visible) {
     bool currentlyVisible = (el.Visibility() == Visibility::Visible);
     // No-op when already in the target stable state with no transition in flight.
-    if ( visible && currentlyVisible && !g_WidgetFadeStoryboard) return;
+    if ( visible && currentlyVisible && !ui->widgetFade) return;
     if (!visible && !currentlyVisible)                            return;
     // Don't restart a storyboard already animating toward the same target — that
     // would snap opacity to 0 mid-animation and cause a visible flash.
-    if (g_WidgetFadeStoryboard && g_WidgetFadeTargetVisible == visible) return;
+    if (ui->widgetFade && ui->fadeTargetVisible == visible) return;
 
-    if (g_WidgetFadeStoryboard) {
-        try { g_WidgetFadeStoryboard.Stop(); } catch (...) {}
-        g_WidgetFadeStoryboard = nullptr;
+    ui->widgetCompleted.revoke();
+    if (ui->widgetFade) {
+        try { ui->widgetFade.Stop(); } catch (...) {}
+        ui->widgetFade = nullptr;
     }
 
     DoubleAnimation anim;
@@ -1797,18 +1935,19 @@ static void SetWidgetVisible(UIElement el, bool visible) {
 
     if (!visible) {
         auto weakEl = make_weak(el);
-        sb.Completed([weakEl](IInspectable const&, IInspectable const&) {
+        ui->widgetCompleted = sb.Completed(auto_revoke, [weakEl](IInspectable const&, IInspectable const&) {
+            if (g_Unloading) return;
             if (auto e = weakEl.get()) e.Visibility(Visibility::Collapsed);
         });
     }
 
-    g_WidgetFadeTargetVisible = visible;
-    g_WidgetFadeStoryboard = sb;
+    ui->fadeTargetVisible = visible;
+    ui->widgetFade = sb;
     sb.Begin();
 }
 
-static void StartMarqueeIfNeeded(Canvas titleCanvas, TextBlock titleTb) {
-    StopMarquee();
+static void StartMarqueeIfNeeded(Binding const& ui, Canvas titleCanvas, TextBlock titleTb) {
+    StopMarquee(ui);
 
     double canvasW = titleCanvas.ActualWidth();
     double textW   = titleTb.ActualWidth();  // natural width of copy 1
@@ -1857,15 +1996,13 @@ static void StartMarqueeIfNeeded(Canvas titleCanvas, TextBlock titleTb) {
         L"(UIElement.RenderTransform).(TranslateTransform.X)");
     sb.Children().Append(anim);
 
-    g_MarqueeStoryboard = sb;
+    ui->marquee = sb;
     sb.Begin();
 }
 
 // All publishing happens on the XAML apartment that starts this coroutine.
-static winrt::fire_and_forget LoadArtworkAsync(weak_ref<Image> weakImage,
-                                              IRandomAccessStreamReference ref) {
-    ++g_AsyncTasks;
-    struct Guard { ~Guard() { --g_AsyncTasks; } } guard;
+static IAsyncAction LoadArtworkAsync(weak_ref<Image> weakImage,
+                                     IRandomAccessStreamReference ref) {
     auto current = [&]() -> Image {
         if (g_Unloading.load()) return nullptr;
         auto image = weakImage.get();
@@ -1873,9 +2010,9 @@ static winrt::fire_and_forget LoadArtworkAsync(weak_ref<Image> weakImage,
     };
 
     try {
-        auto stream = co_await ref.OpenReadAsync();
+        auto stream = co_await PendingOperation(ref.OpenReadAsync()).operation;
         if (!current() || stream.Size() > 32ULL * 1024 * 1024) co_return;
-        auto decoder = co_await BitmapDecoder::CreateAsync(stream);
+        auto decoder = co_await PendingOperation(BitmapDecoder::CreateAsync(stream)).operation;
         if (!current()) co_return;
         uint32_t w = decoder.PixelWidth();
         uint32_t h = decoder.PixelHeight();
@@ -1891,9 +2028,9 @@ static winrt::fire_and_forget LoadArtworkAsync(weak_ref<Image> weakImage,
         transform.ScaledWidth(width);
         transform.ScaledHeight(height);
 
-        auto pixelData = co_await decoder.GetPixelDataAsync(
+        auto pixelData = co_await PendingOperation(decoder.GetPixelDataAsync(
             BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, transform,
-            ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage);
+            ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage)).operation;
         if (!current()) co_return;
         auto bytes = pixelData.DetachPixelData();
         size_t byteCount = size_t(width) * height * 4;
@@ -1905,7 +2042,7 @@ static winrt::fire_and_forget LoadArtworkAsync(weak_ref<Image> weakImage,
         // Some providers do not implement CloneStream. The decoder and the
         // widget consume this seekable stream sequentially.
         stream.Seek(0);
-        co_await bitmap.SetSourceAsync(stream);
+        co_await PendingOperation(bitmap.SetSourceAsync(stream)).operation;
         if (auto image = current()) {
             image.Source(bitmap);
             image.Visibility(Visibility::Visible);
@@ -1946,7 +2083,7 @@ static winrt::fire_and_forget LoadArtworkAsync(weak_ref<Image> weakImage,
     }
 }
 
-static void ApplyStateToWidget(Grid widget) {
+static void ApplyStateToWidget(Binding const& ui, Grid widget) {
     if (!widget || g_Unloading.load()) return;
     const auto settings = GetSettings();
 
@@ -2013,16 +2150,17 @@ static void ApplyStateToWidget(Grid widget) {
             // Track changed — crossfade: fade out, swap text, fade back in.
             // Only reset scroll on a track change.
             if (titleChanged) {
-                StopMarquee();
+                StopMarquee(ui);
                 if (auto scroller = FindByName<StackPanel>(widget, kTitleScrollerName))
                     if (auto tt = scroller.RenderTransform().try_as<TranslateTransform>())
                         tt.X(0.0);
             }
 
             // Stop any running text fade storyboard.
-            if (g_TextFadeStoryboard) {
-                try { g_TextFadeStoryboard.Stop(); } catch (...) {}
-                g_TextFadeStoryboard = nullptr;
+            ui->textCompleted.revoke();
+            if (ui->textFade) {
+                try { ui->textFade.Stop(); } catch (...) {}
+                ui->textFade = nullptr;
             }
 
             // Build the scroller panel element (parent of title1+title2) for fade target.
@@ -2051,9 +2189,10 @@ static void ApplyStateToWidget(Grid widget) {
             hstring capturedTitle  = newTitle;
             hstring capturedArtist = newArtist;
 
-            fadeOut.Completed([weakTitle1, weakTitle2, weakArtistTb, weakScroller,
+            ui->textCompleted = fadeOut.Completed(auto_revoke, [weakTitle1, weakTitle2, weakArtistTb, weakScroller,
                                capturedTitle, capturedArtist]
                               (IInspectable const&, IInspectable const&) {
+                if (g_Unloading) return;
                 // Swap text while invisible.
                 if (auto t1 = weakTitle1.get())   t1.Text(capturedTitle);
                 if (auto t2 = weakTitle2.get())   t2.Text(capturedTitle);
@@ -2075,7 +2214,7 @@ static void ApplyStateToWidget(Grid widget) {
                 fadeIn.Begin();
             });
 
-            g_TextFadeStoryboard = fadeOut;
+            ui->textFade = fadeOut;
             fadeOut.Begin();
             handledByFade = true;
         }
@@ -2169,7 +2308,7 @@ static void ApplyStateToWidget(Grid widget) {
                 fill.Width(ratio * track.ActualWidth());
                 // Sync timer baseline so interpolation continues from this SMTC-reported
                 // position rather than from whenever the timer originally started.
-                g_ProgressLastTickMs = GetTickCount64();
+                ui->lastTickMs = GetTickCount64();
             }
         }
     }
@@ -2189,51 +2328,69 @@ static void ApplyStateToWidget(Grid widget) {
     // state update (play/pause toggle, color change, etc.) and resetting the
     // elapsed-time baseline unnecessarily.
     if (isPlaying && durationMs > 0) {
-        if (!g_ProgressTimer) {
-            g_ProgressLastTickMs = GetTickCount64();
-            StartProgressTimer(widget);
+        if (!ui->timer) {
+            ui->lastTickMs = GetTickCount64();
+            StartProgressTimer(ui, widget);
         }
     } else {
-        StopProgressTimer();
+        StopProgressTimer(ui);
     }
 
     // SC-SP-4: fade widget in or out instead of snapping visibility.
-    SetWidgetVisible(widget, hasMedia && !g_FullscreenHidden.load());
+    SetWidgetVisible(ui, widget, hasMedia && !g_FullscreenHidden.load());
 }
 
 static void RefreshWidgetUI() {
     if (g_Unloading.load()) return;
-    Grid widget{ nullptr };
-    {
-        std::lock_guard<std::mutex> g(g_WidgetMutex);
-        widget = g_WidgetRoot.get();
-    }
-    if (!widget) return;
-    try {
-        auto weak = make_weak(widget);
-        widget.Dispatcher().RunAsync(
-            Windows::UI::Core::CoreDispatcherPriority::Normal,
-            [weak]() {
-                if (auto w = weak.get()) ApplyStateToWidget(w);
-            });
-    } WH_CATCH(L"RefreshWidgetUI/dispatch")
+    auto ui = CurrentWidget();
+    if (!ui) return;
+    QueueUi(ui->dispatcher, CoreDispatcherPriority::Normal, [ui] {
+        if (auto widget = ui->widget.get()) ApplyStateToWidget(ui, widget);
+    });
 }
 
 // ---------- Injection ----------
+static void ReleaseWidget(Binding const& ui);
+
 static void InjectWidgetInto(Grid rootGrid) {
     if (!rootGrid) return;
 
-    // Already injected?
     auto existing = FindByName<Grid>(rootGrid, kWidgetRootName);
-    if (existing) {
-        {
-            std::lock_guard<std::mutex> g(g_WidgetMutex);
-            g_WidgetRoot = make_weak(existing);
-            g_RootGrid   = make_weak(rootGrid);
+    auto dispatcher = rootGrid.Dispatcher();
+    std::vector<Binding> bindings;
+    {
+        std::lock_guard lock(g_WidgetMutex);
+        bindings = g_Widgets;
+    }
+    Binding ui;
+    for (auto const& candidate : bindings) {
+        if (candidate->dispatcher != dispatcher) continue;
+        auto oldRoot = candidate->root.get();
+        auto oldWidget = candidate->widget.get();
+        if (existing && oldWidget == existing) {
+            ui = candidate;
+        } else if (!oldRoot || !oldWidget || oldWidget.Parent() != oldRoot) {
+            // Explorer can rebuild its visual tree and still retain the old
+            // controls. Revoke their subscriptions on this dispatcher now.
+            ReleaseWidget(candidate);
+            std::lock_guard lock(g_WidgetMutex);
+            std::erase(g_Widgets, candidate);
         }
-        ApplyStateToWidget(existing);
-        // Signal even on the "already present" path — the GSMTC thread waits
-        // on this event and the widget is ready either way.
+    }
+    if (!ui) {
+        ui = std::make_shared<WidgetBinding>();
+        ui->dispatcher = dispatcher;
+        ui->root = make_weak(rootGrid);
+        std::lock_guard lock(g_WidgetMutex);
+        g_Widgets.push_back(ui);
+    }
+    {
+        std::lock_guard lock(g_WidgetMutex);
+        g_CurrentWidget = ui;
+    }
+    if (existing) {
+        ui->widget = make_weak(existing);
+        ApplyStateToWidget(ui, existing);
         SignalGsmtcStart();
         return;
     }
@@ -2250,37 +2407,28 @@ static void InjectWidgetInto(Grid rootGrid) {
         }
     }
 
-    auto widget = BuildWidget();
+    auto widget = BuildWidget(ui);
+    ui->widget = make_weak(widget);
+    ui->tray = tray ? make_weak(tray) : weak_ref<FrameworkElement>{nullptr};
     rootGrid.Children().Append(widget);
-
-    {
-        std::lock_guard<std::mutex> g(g_WidgetMutex);
-        g_WidgetRoot   = make_weak(widget);
-        g_RootGrid     = make_weak(rootGrid);
-        if (g_TrayResizeToken.value) {
-            if (auto previousTray = g_SystemTray.get())
-                try { previousTray.SizeChanged(g_TrayResizeToken); } catch (...) {}
-            g_TrayResizeToken = {};
-        }
-        g_SystemTray = tray ? make_weak(tray) : weak_ref<FrameworkElement>{ nullptr };
-    }
     g_hTaskbarWnd.store(FindWindowW(L"Shell_TrayWnd", nullptr));
 
     // Keep the subscription when changing position so switching back to Right
     // mode tracks tray resizes without reinjecting the widget.
     if (tray) {
-        g_TrayResizeToken = tray.SizeChanged(
-            [](IInspectable const&, SizeChangedEventArgs const&) {
-                if (GetSettings().widgetPosition == WidgetPosition::Right) UpdateWidgetMargin();
+        ui->events.traySize = tray.SizeChanged(auto_revoke,
+            [owner = std::weak_ptr(ui)](IInspectable const&, SizeChangedEventArgs const&) {
+                auto ui = owner.lock();
+                if (ui && !g_Unloading && GetSettings().widgetPosition == WidgetPosition::Right) UpdateWidgetMargin(ui);
             });
     }
 
-    UpdateWidgetMargin();  // set initial margin
+    UpdateWidgetMargin(ui);  // set initial margin
     // Re-run once the first layout pass completes so ActualWidth() is valid.
-    widget.Loaded([](IInspectable const&, RoutedEventArgs const&) {
-        UpdateWidgetMargin();
+    ui->events.loaded = widget.Loaded(auto_revoke, [owner = std::weak_ptr(ui)](IInspectable const&, RoutedEventArgs const&) {
+        if (auto ui = owner.lock(); ui && !g_Unloading) UpdateWidgetMargin(ui);
     });
-    ApplyStateToWidget(widget);
+    ApplyStateToWidget(ui, widget);
 
     SignalGsmtcStart();
 }
@@ -2291,12 +2439,13 @@ static void ScheduleScanAsync(FrameworkElement startNode) {
     bool expected = false;
     if (!g_ScanPending.compare_exchange_strong(expected, true)) return;
 
-    auto weak = make_weak(startNode);
+    struct ScanGuard { ~ScanGuard() { g_ScanPending = false; } };
     try {
-        startNode.Dispatcher().RunAsync(
+        auto weak = make_weak(startNode);
+        auto guard = std::make_shared<ScanGuard>();
+        QueueUi(startNode.Dispatcher(),
             Windows::UI::Core::CoreDispatcherPriority::Low,
-            [weak]() {
-                g_ScanPending = false;
+            [weak, guard]() {
                 if (g_Unloading.load()) return;
                 auto node = weak.get();
                 if (!node) return;
@@ -2316,80 +2465,57 @@ static void ScheduleScanAsync(FrameworkElement startNode) {
     }
 }
 
-static void RemoveWidget() {
-    Grid widget{ nullptr };
-    Grid rootGrid{ nullptr };
-    {
-        std::lock_guard<std::mutex> g(g_WidgetMutex);
-        widget = g_WidgetRoot.get();
-        rootGrid = g_RootGrid.get();
-        g_WidgetRoot = nullptr;
-        g_RootGrid = nullptr;
-    }
-    if (!widget || !rootGrid) return;
-
-    try {
-        auto weakGrid  = make_weak(rootGrid);
-        auto weakWidget = make_weak(widget);
-        auto dispatcher = rootGrid.Dispatcher();
-        auto cleanup = [weakGrid, weakWidget]() {
-            // All XAML cleanup must happen on the dispatcher thread.
-            StopMarquee();
-            StopProgressTimer();
-            if (g_TextFadeStoryboard) {
-                try { g_TextFadeStoryboard.Stop(); } catch (...) {}
-                g_TextFadeStoryboard = nullptr;
-            }
-            if (g_WidgetFadeStoryboard) {
-                try { g_WidgetFadeStoryboard.Stop(); } catch (...) {}
-                g_WidgetFadeStoryboard = nullptr;
-            }
-            // Revoke SizeChanged token on the correct (UI) thread.
-            if (g_TitleSizeChangedToken.value) {
-                if (auto w = weakWidget.get()) {
-                    if (auto tb = FindByName<TextBlock>(w, kTitleName))
-                        tb.SizeChanged(g_TitleSizeChangedToken);
-                }
-                g_TitleSizeChangedToken = {};
-            }
-            if (g_TrayResizeToken.value) {
-                if (auto tray = g_SystemTray.get())
-                    try { tray.SizeChanged(g_TrayResizeToken); } catch (...) {}
-                g_TrayResizeToken = {};
-            }
-            if (HWND fly = g_FlyoutHwnd.load())
-                PostMessageW(fly, WM_FLYOUT_HIDE_NOW, 0, 0);
-            auto g = weakGrid.get();
-            if (!g) return;
-            auto children = g.Children();
-            for (int i = (int)children.Size() - 1; i >= 0; --i) {
-                auto el = children.GetAt(i).try_as<FrameworkElement>();
-                if (el && std::wstring(el.Name()) == kWidgetRootName) {
-                    children.RemoveAt(i);
-                }
-            }
-        };
-        if (dispatcher.HasThreadAccess()) {
-            cleanup();
-        } else {
-            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, cleanup).get();
+static void ReleaseWidget(Binding const& ui) {
+    ui->events = {};
+    ui->textCompleted.revoke();
+    ui->widgetCompleted.revoke();
+    StopMarquee(ui);
+    StopProgressTimer(ui);
+    for (auto* storyboard : {&ui->textFade, &ui->widgetFade}) {
+        if (*storyboard) {
+            try { storyboard->Stop(); } catch (...) {}
+            *storyboard = nullptr;
         }
-    } WH_CATCH(L"RemoveWidget")
+    }
+    auto root = ui->root.get();
+    auto widget = ui->widget.get();
+    uint32_t index;
+    ui->widget = nullptr;
+    if (root && widget && root.Children().IndexOf(widget, index)) root.Children().RemoveAt(index);
+}
+
+static void RemoveWidgets() {
+    std::vector<Binding> widgets;
+    {
+        std::lock_guard lock(g_WidgetMutex);
+        widgets.swap(g_Widgets);
+        g_CurrentWidget.reset();
+    }
+    for (auto const& ui : widgets) {
+        try {
+            if (ui->dispatcher.HasThreadAccess()) {
+                ReleaseWidget(ui);
+            } else {
+                auto cleanup = ui->dispatcher.TryRunAsync(CoreDispatcherPriority::Normal,
+                    [ui] { ReleaseWidget(ui); });
+                PumpUntil([&] { return cleanup.Status() != AsyncStatus::Started; });
+                if (!cleanup.GetResults()) Wh_Log(L"Widget dispatcher has shut down");
+            }
+        } WH_CATCH(L"RemoveWidgets")
+    }
 }
 
 // ---------- GSMTC ----------
 
-static winrt::fire_and_forget UpdateTimelineAsync(int idx) {
-    g_AsyncTasks++;
-    struct AsyncTaskGuard { ~AsyncTaskGuard() { g_AsyncTasks--; } } taskGuard;
+static void UpdateTimeline(int idx) {
 
     GlobalSystemMediaTransportControlsSession session{ nullptr };
     {
         std::lock_guard<std::mutex> lk(g_MediaMutex);
-        if (g_Unloading.load() || idx < 0 || idx >= g_MediaStateCount) co_return;
+        if (g_Unloading.load() || idx < 0 || idx >= g_MediaStateCount) return;
         session = g_MediaStates[idx].session;
     }
-    if (!session) co_return;
+    if (!session) return;
 
     int64_t posMs = 0, durMs = 0;
     try {
@@ -2401,23 +2527,21 @@ static winrt::fire_and_forget UpdateTimelineAsync(int idx) {
             durMs = (end - start).count() / 10'000;
             posMs = pos.count() / 10'000;
         }
-    } WH_CATCH(L"UpdateTimelineAsync")
+    } WH_CATCH(L"UpdateTimeline")
 
     {
         std::lock_guard<std::mutex> lk(g_MediaMutex);
-        if (g_Unloading.load() || idx >= g_MediaStateCount) co_return;
-        if (g_MediaStates[idx].session != session) co_return;
+        if (g_Unloading.load() || idx >= g_MediaStateCount) return;
+        if (g_MediaStates[idx].session != session) return;
         auto& m = g_MediaStates[idx];
-        if (m.positionMs == posMs && m.durationMs == durMs) co_return;
+        if (m.positionMs == posMs && m.durationMs == durMs) return;
         m.positionMs = posMs;
         m.durationMs = durMs;
     }
     RefreshWidgetUI();
 }
 
-static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
-    g_AsyncTasks++;
-    struct AsyncTaskGuard { ~AsyncTaskGuard() { g_AsyncTasks--; } } taskGuard;
+static IAsyncAction UpdateOneSessionAsync(int idx) {
 
     GlobalSystemMediaTransportControlsSession session{ nullptr };
     SessionSource source = SessionSource::Unknown;
@@ -2445,7 +2569,7 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
     IRandomAccessStreamReference newThumbRef = isLibby ? previousThumb : nullptr;
     int64_t posMs = 0, durMs = 0;
     try {
-        auto props = co_await session.TryGetMediaPropertiesAsync();
+        auto props = co_await PendingOperation(session.TryGetMediaPropertiesAsync()).operation;
         if (props) {
             title  = props.Title().c_str();
             artist = props.Artist().c_str();
@@ -2499,7 +2623,8 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
                     InMemoryRandomAccessStream stream;
                     DataWriter writer(stream);
                     writer.WriteBytes(kLibbyIconPng);
-                    if (co_await writer.StoreAsync() == sizeof(kLibbyIconPng)) {
+                    auto written = co_await PendingOperation(writer.StoreAsync()).operation;
+                    if (written == sizeof(kLibbyIconPng)) {
                         writer.DetachStream();
                         stream.Seek(0);
                         newThumbRef = RandomAccessStreamReference::CreateFromStream(stream);
@@ -2520,6 +2645,7 @@ static winrt::fire_and_forget UpdateOneSessionAsync(int idx) {
             }
         }
     } WH_CATCH(L"UpdateOneSessionAsync")
+    if (g_Unloading) co_return;
 
     try {
         auto tl = session.GetTimelineProperties();
@@ -2647,7 +2773,7 @@ static void DoEnumerateAndRefresh() {
             } WH_CATCH(L"DoEnum/PlaybackInfoChanged")
             try {
                 m.timelineChangedToken = s.TimelinePropertiesChanged(
-                    [idx = g_MediaStateCount](auto&&, auto&&) { UpdateTimelineAsync(idx); });
+                    [idx = g_MediaStateCount](auto&&, auto&&) { UpdateTimeline(idx); });
             } WH_CATCH(L"DoEnum/TimelinePropertiesChanged")
             try {
                 auto pb = s.GetPlaybackInfo();
@@ -2671,40 +2797,79 @@ static void DoEnumerateAndRefresh() {
     RefreshWidgetUI();
 }
 
+static void RemoveMediaSubscriptions() {
+    SessionCleanupData cleanupList[MAX_SESSIONS];
+    int cleanupCount = 0;
+    GlobalSystemMediaTransportControlsSessionManager mgr{ nullptr };
+    event_token mgrToken{};
+    {
+        std::lock_guard<std::mutex> g(g_MediaMutex);
+        mgr = g_SessionManager;
+        mgrToken = g_SessionsChangedToken;
+        g_SessionsChangedToken = {};
+        g_SessionManager = nullptr;
+
+        cleanupCount = g_MediaStateCount;
+        for (int i = 0; i < g_MediaStateCount; ++i) {
+            cleanupList[i] = DetachSessionLocked(i);
+        }
+        g_MediaStateCount = 0;
+    }
+
+    try {
+        if (mgr && mgrToken.value) {
+            mgr.SessionsChanged(mgrToken);
+        }
+    } catch (...) {}
+
+    for (int i = 0; i < cleanupCount; ++i) {
+        PerformSessionCleanup(cleanupList[i]);
+    }
+}
+
+static void RunGsmtcUntilStopped() {
+    HANDLE events[] = {g_WorkerStop, g_GsmtcStartEvent};
+    if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+        return;
+
+    auto request = GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
+    // Keep the STA responsive while obtaining the manager. The worker owns
+    // the request, so no late completion delegate can outlive this thread.
+    while (request.Status() == AsyncStatus::Started) {
+        if (!DispatchWorkerMessage(100)) {
+            request.Cancel();
+            return;
+        }
+    }
+    if (g_Unloading.load()) return;
+    auto manager = request.GetResults();
+    if (!manager) return;
+    {
+        std::lock_guard<std::mutex> lk(g_MediaMutex);
+        g_SessionManager = manager;
+    }
+    try {
+        g_SessionsChangedToken = manager.SessionsChanged(
+            [](auto&&, auto&&) { DoEnumerateAndRefresh(); });
+    } WH_CATCH(L"GsmtcThread/SessionsChanged")
+    DoEnumerateAndRefresh();
+    while (DispatchWorkerMessage()) {}
+}
+
+static void DrainMediaApartment() {
+    RemoveMediaSubscriptions();
+    // Continuations can return to this STA after a provider receives Cancel.
+    PumpUntil([] { return !winrt::get_module_lock(); });
+}
+
 static DWORD WINAPI GsmtcThreadFunc(LPVOID) {
-    // Guard against the narrow race where the thread is created just as uninit begins.
-    if (g_Unloading.load()) return 0;
+    if (g_Unloading) return 0;
     try {
         init_apartment(apartment_type::single_threaded);
-        struct ApartmentGuard { ~ApartmentGuard() { uninit_apartment(); } } apartment;
-
-        HANDLE events[] = {g_WorkerStop, g_GsmtcStartEvent};
-        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
-            return 0;
-
-        auto request = GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
-        // Keep the STA responsive while obtaining the manager. The worker owns
-        // the request, so no late completion delegate can outlive this thread.
-        while (request.Status() == AsyncStatus::Started) {
-            if (!DispatchWorkerMessage(100)) {
-                request.Cancel();
-                return 0;
-            }
-        }
-        if (g_Unloading.load()) return 0;
-        auto manager = request.GetResults();
-        if (!manager) return 0;
-        {
-            std::lock_guard<std::mutex> lk(g_MediaMutex);
-            g_SessionManager = manager;
-        }
-        try {
-            g_SessionsChangedToken = manager.SessionsChanged(
-                [](auto&&, auto&&) { DoEnumerateAndRefresh(); });
-        } WH_CATCH(L"GsmtcThread/SessionsChanged")
-        DoEnumerateAndRefresh();
-        while (DispatchWorkerMessage()) {}
-    } WH_CATCH(L"GsmtcThread")
+        try { RunGsmtcUntilStopped(); } WH_CATCH(L"GsmtcThread")
+        DrainMediaApartment();
+        uninit_apartment();
+    } WH_CATCH(L"GsmtcThread/STA")
     return 0;
 }
 
@@ -2913,94 +3078,61 @@ void Wh_ModBeforeUninit() {
 }
 
 void Wh_ModUninit() {
-    g_Unloading = true;
+    CancelPendingOperations();
     if (g_InitialScanThread.joinable()) g_InitialScanThread.join();
-
     if (g_WorkerStop) SetEvent(g_WorkerStop);
+
+    // Windhawk has disabled the hook. Drain admitted dispatcher callbacks
+    // before taking the final snapshot of all widget registrations.
+    PumpUntil([] { return !g_HookCallCounter && !g_DispatchJobs; });
+    RemoveWidgets();
+
     for (HANDLE thread : {g_FlyoutThread, g_PollThread, g_GsmtcThread}) {
         if (thread) {
-            WaitForSingleObject(thread, INFINITE);
+            PumpUntil([&] { return WaitForSingleObject(thread, 0) == WAIT_OBJECT_0; });
             CloseHandle(thread);
         }
     }
     g_FlyoutThread = g_PollThread = g_GsmtcThread = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
-        if (g_FlyoutArtHBitmap) DeleteObject(g_FlyoutArtHBitmap);
-        g_FlyoutArtHBitmap = nullptr;
+    // COM may already have copied an event handler when its token was revoked.
+    // Delegates and IAsyncAction frames hold the C++/WinRT DLL module lock
+    // through destruction, including callbacks that have yet to enter our code.
+    PumpUntil([] { return !winrt::get_module_lock(); });
+    winrt::clear_factory_cache();
+    if (g_CallbackMta) {
+        CoDecrementMTAUsage(g_CallbackMta);
+        g_CallbackMta = nullptr;
     }
+
+    if (g_FlyoutArtHBitmap) DeleteObject(g_FlyoutArtHBitmap);
+    g_FlyoutArtHBitmap = nullptr;
     if (g_WorkerStop) { CloseHandle(g_WorkerStop); g_WorkerStop = nullptr; }
     {
-        std::lock_guard<std::mutex> lock(g_GsmtcStartMutex);
+        std::lock_guard lock(g_GsmtcStartMutex);
         if (g_GsmtcStartEvent) CloseHandle(g_GsmtcStartEvent);
         g_GsmtcStartEvent = nullptr;
-    }
-
-    SessionCleanupData cleanupList[MAX_SESSIONS];
-    int cleanupCount = 0;
-    GlobalSystemMediaTransportControlsSessionManager mgr{ nullptr };
-    event_token mgrToken{};
-    {
-        std::lock_guard<std::mutex> g(g_MediaMutex);
-        mgr = g_SessionManager;
-        mgrToken = g_SessionsChangedToken;
-        g_SessionsChangedToken = {};
-        g_SessionManager = nullptr;
-        
-        cleanupCount = g_MediaStateCount;
-        for (int i = 0; i < g_MediaStateCount; ++i) {
-            cleanupList[i] = DetachSessionLocked(i);
-        }
-        g_MediaStateCount = 0;
-    }
-
-    try {
-        if (mgr && mgrToken.value) {
-            mgr.SessionsChanged(mgrToken);
-        }
-    } catch (...) {}
-
-    for (int i = 0; i < cleanupCount; ++i) {
-        PerformSessionCleanup(cleanupList[i]);
-    }
-
-    RemoveWidget();
-
-    // Spin until in-flight hooks finish.
-    for (int i = 0; i < 50 && g_HookCallCounter.load() > 0; ++i) Sleep(100);
-
-    // Spin until in-flight async tasks finish (50 × 100 ms = 5 s, matching hook drain).
-    for (int i = 0; i < 50 && g_AsyncTasks.load() > 0; ++i) Sleep(100);
-    if (g_AsyncTasks.load() > 0) {
-        Wh_Log(L"[uninit] WARNING: async task drain timed out (%d tasks remaining)",
-               g_AsyncTasks.load());
     }
 }
 
 void Wh_ModSettingsChanged() {
+    if (g_Unloading) return;
     LoadSettings();
     const auto settings = GetSettings();
     if (HWND fly = g_FlyoutHwnd.load())
         PostMessageW(fly, WM_FLYOUT_SETTINGS, 0, 0);
-    Grid widget{ nullptr };
-    {
-        std::lock_guard<std::mutex> g(g_WidgetMutex);
-        widget = g_WidgetRoot.get();
-    }
-    if (!widget) return;
+    auto ui = CurrentWidget();
+    if (!ui || g_Unloading) return;
     try {
-        auto weak = make_weak(widget);
         int w = settings.panelWidth, h = settings.panelHeight;
         double fs = settings.fontSize;
         HorizontalAlignment ha =
             settings.widgetPosition == WidgetPosition::Left   ? HorizontalAlignment::Left   :
             settings.widgetPosition == WidgetPosition::Center ? HorizontalAlignment::Center :
                                                                   HorizontalAlignment::Right;
-        widget.Dispatcher().RunAsync(
-            Windows::UI::Core::CoreDispatcherPriority::Normal,
-            [weak, w, h, fs, ha]() {
+        QueueUi(ui->dispatcher, CoreDispatcherPriority::Normal,
+            [ui, w, h, fs, ha]() {
                 if (g_Unloading.load()) return;
-                auto g = weak.get();
+                auto g = ui->widget.get();
                 if (!g) return;
                 g.Width((double)w);
                 g.HorizontalAlignment(ha);
@@ -3022,8 +3154,8 @@ void Wh_ModSettingsChanged() {
                 if (auto ts = FindByName<TextBlock>(g, kTimestampName))
                     ts.FontSize(std::max(8.0, fs - 2.0));
                 if (auto s = FindByName<TextBlock>(g, kSessionCountName)) s.FontSize(fs);
-                ApplyStateToWidget(g);
-                UpdateWidgetMargin();  // must run on UI thread
+                ApplyStateToWidget(ui, g);
+                UpdateWidgetMargin(ui);  // must run on UI thread
             });
     } catch (...) {}
 }

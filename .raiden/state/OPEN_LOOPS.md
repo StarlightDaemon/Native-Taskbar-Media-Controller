@@ -4,16 +4,17 @@
 
 ## Active
 
-- **OL-16 · open** — Complete asynchronous teardown. Implement the remaining lifetime guarantees and verify them during owner-authorized unload testing.
 - **OL-17 · held: owner** — Runtime acceptance of the worker, artwork and settings changes. Loading the branch in Windhawk requires owner approval.
-
-### OL-16 · Asynchronous callbacks during hot unload
-
-The worker stop event, joined threads, worker-owned manager request and synchronous widget cleanup address part of the December safety review. Dispatcher jobs at low priority, subscriptions on retained XAML objects and media/artwork coroutines still need an end-to-end lifetime guarantee. The current five-second drain can expire with work outstanding. Track pending work through completion or cancellation and keep apartments that must run continuations alive until that work finishes. Verify delayed providers, queued UI work and repeated unload in an owner-authorized session. Keep the branch out of releases until this is resolved.
 
 ### OL-17 · Worker, artwork and settings acceptance
 
-The branch replaces the shared temp-file icon, bounds thumbnail input and decoded pixels, joins dedicated workers and publishes settings as a snapshot. Local verification covers compilation, linking, the in-memory icon and decoding, image size boundaries, and early and delayed worker stops. During owner-authorized runtime testing, check cold and warm startup, session switching during art loads, normal and missing artwork, Libby, fullscreen transitions, settings changes and changing position back to Right. Coordinate the independent OL-15 feature branch before integration.
+The branch replaces the shared temp-file icon, bounds thumbnail input and decoded pixels, joins dedicated workers and publishes settings as a snapshot. Local verification covers compilation, linking, the in-memory icon and decoding, image size boundaries, and early and delayed worker stops. During owner-authorized runtime testing, check repeated unload with media and artwork active, cold and warm startup, session switching during art loads, normal and missing artwork, Libby, fullscreen transitions, settings changes and changing position back to Right. Coordinate the independent OL-15 feature branch before integration.
+
+## OL-16 · Asynchronous callbacks during hot unload · closed on the safety branch, 2026-12-03
+
+The mod seals new work, cancels registered dispatcher and provider operations, revokes each widget's handlers on its dispatcher, and drains outstanding WinRT delegates and coroutine frames before unloading. The media STA keeps pumping and the mod retains the MTA until teardown finishes. A provider that indefinitely retains a callback can delay unload.
+
+[Offline regression runner](../../tests/verify-hot-unload.ps1) builds the x64 production DLL and a fixture using the same teardown code. Each full run verifies 28 physical DLL unloads, including delayed media, artwork, canceled and already-running UI work, a copied event invoked after revocation, and real XAML controls held by the host after unload. The longest controlled delay is 5.5 seconds after cancellation. Owner-run acceptance in Explorer remains under OL-17.
 
 ## ~~OL-12: CURRENT_STATE.md release-note accretion (audit P3 residue)~~ closed (2026-11-23)
 

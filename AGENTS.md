@@ -4,7 +4,7 @@ A Windhawk mod (v1.5.0) that injects a native media controller into the Windows 
 
 ## Verifying changes
 
-Windhawk compiles the mod when loaded. For an offline check, invoke the installed Windhawk Clang compiler against the source using its x86-64 compile flags, real Windhawk headers, the matching engine import library and the source's compiler options. Write the DLL outside the installed mod directories. The repo has no build script or test suite.
+Run `pwsh -File tests/verify-hot-unload.ps1` on Windows for the offline x64 build and hot-unload regression tests. It compiles the production DLL, then exercises the same teardown code in an isolated test DLL with delayed providers and real desktop XAML. Outputs go to a fresh temporary directory by default. The script accepts `-OutputDirectory` and `-WindhawkRoot`.
 - Loading, reloading or installing the mod changes the running taskbar, so it's the owner's step, not an agent's. Don't load or install it unless the owner asks.
 - Without loading, verify by careful review of `native-taskbar-media-controller.wh.cpp`: the mod metadata and settings blocks at the top, version strings kept in sync (the `@version` line, `README.md`, `.raiden/state/CURRENT_STATE.md`, `.raiden/state/GOALS.md`), and the teardown rules below.
 

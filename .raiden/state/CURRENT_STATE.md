@@ -16,7 +16,7 @@ Current facts only. Dated history is in `WORK_LOG.md`; releases are git tags.
 - Audiobook mode: sessions over an hour, or with chapter keywords, use the skip buttons for chapters and show the playback speed.
 - Display: marquee title, progress bar with timestamps and smooth interpolation, text crossfade, widget fade, Acrylic background only (D-3), adaptive text colour, fullscreen and auto-hide-taskbar hiding.
 - Position setting: Right, Left or Center, with `OffsetX`. Right mode follows the tray width live.
-- Hot unload is a known lifecycle risk in the released version. See OL-16 in `OPEN_LOOPS.md`.
+- Hot unload in v1.5.0 can return with work outstanding. The unreleased safety branch fixes this and passes offline regression testing (OL-16). Explorer acceptance remains under OL-17 in [Open Loops](OPEN_LOOPS.md).
 
 ## Known limits
 
