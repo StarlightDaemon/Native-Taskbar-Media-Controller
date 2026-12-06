@@ -1,5 +1,9 @@
 # Work Log
 
+## [2026-12-05] v1.6.0 GitHub release
+
+The tagged source includes the flyout shuffle and repeat indicators and the worker, artwork, settings, and hot-unload fixes. The x64 production DLL built successfully and all 28 offline fixture unloads passed on the versioned source. Live Explorer checks remain open under OL-15 and OL-17.
+
 ## [2026-12-05] Combined safety and flyout candidate
 
 The `codex/integration-candidate` branch combines OL-16 with the shuffle and repeat indicators. Both indicators now update on a single refresh even when both modes change together. The x64 production build succeeded and the offline host completed 28 fixture DLL unloads, including delayed media and artwork, queued and running UI callbacks, a copied event after revocation, and retained desktop XAML controls. Live acceptance is deferred under OL-15 and OL-17.

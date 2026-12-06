@@ -1,6 +1,6 @@
 # Native Taskbar Media Controller
 
-A Windhawk mod (v1.5.0) that injects a native media controller into the Windows 11 taskbar's own XAML tree: now-playing text and art from any GSMTC media session, playback controls, a hover flyout, multi-session cycling and an audiobook mode. The whole mod is one source file. It is a public GitHub repository (StarlightDaemon/Native-Taskbar-Media-Controller), and the mod is listed in Windhawk's mod catalog.
+A Windhawk mod (v1.6.0) that injects a native media controller into the Windows 11 taskbar's own XAML tree: now-playing text and art from any GSMTC media session, playback controls, a hover flyout, multi-session cycling and an audiobook mode. The whole mod is one source file. It is a public GitHub repository (StarlightDaemon/Native-Taskbar-Media-Controller), and the mod is listed in Windhawk's mod catalog.
 
 ## Verifying changes
 

@@ -2,11 +2,11 @@
 
 > A [Windhawk](https://windhawk.net) mod that injects a native media controller directly into the Windows 11 taskbar.
 
-**Current release: v1.5.0**
+**Current release:** [v1.6.0](https://github.com/StarlightDaemon/Native-Taskbar-Media-Controller/releases/tag/v1.6.0)
 
 Native Taskbar Media Controller remains available as a standalone Windhawk mod for people who just want media controls in the Windows 11 taskbar. Development has slowed while another project takes priority.
 
-The unreleased candidate built successfully for x64 Windows. In 28 offline DLL unloads, delayed media, artwork, and UI callbacks finished or were canceled before the test DLL unloaded. The candidate’s behavior in the live Windows 11 taskbar, including its shuffle and repeat indicators, still awaits testing in Explorer with Windhawk. [Candidate and verification details](https://github.com/StarlightDaemon/Native-Taskbar-Media-Controller/blob/73eb5af3736b0d23b9943f0dfbaf66e5e5742640/.raiden/state/WORK_LOG.md#2026-12-05-combined-safety-and-flyout-candidate)
+The x64 release passed 28 offline DLL unload tests covering delayed media, artwork, and UI callbacks. Testing in the live Windows 11 taskbar with Windhawk is still pending, including the shuffle and repeat indicators.
 
 Inserts the widget directly into the taskbar's own XAML tree (`Grid#RootGrid` under `Taskbar.TaskbarFrame`). The widget inherits the taskbar's z-ordering, auto-hide handling, and DPI scaling. The hover flyout uses its own Win32 window.
 
@@ -14,7 +14,7 @@ Inserts the widget directly into the taskbar's own XAML tree (`Grid#RootGrid` un
 
 - **Now playing** — title and artist from any GSMTC-compatible source: Spotify, YouTube Music, Windows Media Player, browsers, audiobook apps, and anything else that registers a media session
 - **Playback controls** — play/pause toggle, skip-next, and skip-back; skip buttons are always shown but dimmed when not supported by the source
-- **Hover flyout** — hovering over the widget shows an expanded panel with full-width album art, title, and artist; follows the system dark/light theme. Small shuffle and repeat icons appear on the artist line when the source reports them as on (SC-HT-3, not yet in a release)
+- **Hover flyout** — hovering over the widget shows an expanded panel with full-width album art, title, and artist; follows the system dark/light theme. Small shuffle and repeat icons appear on the artist line when the source reports them as on
 - **Multi-session** — when multiple media apps are active simultaneously, a session count chip appears in the top-right corner; tap it to cycle through sessions
 - **Audiobook mode** — sessions longer than one hour (or with chapter keywords) are treated as audiobooks: skip buttons navigate chapters and playback speed is shown next to the title
 

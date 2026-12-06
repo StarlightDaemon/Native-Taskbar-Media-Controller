@@ -2,7 +2,7 @@
 // @id              native-taskbar-media-controller
 // @name            Native Taskbar Media Controller
 // @description     Native XAML-injected media controller in the Windows 11 taskbar — shows now-playing info with playback controls.
-// @version         1.5.0
+// @version         1.6.0
 // @author          StarlightDaemon
 // @github          https://github.com/StarlightDaemon/Native-Taskbar-Media-Controller
 // @include         explorer.exe
@@ -26,7 +26,8 @@ auto-hide handling, and DPI scaling. The hover flyout uses its own Win32 window.
 - **Playback controls** — play/pause toggle, skip-next, and skip-back; skip
   buttons are always shown but dimmed when not supported by the source
 - **Hover flyout** — hovering over the widget shows an expanded panel with
-  full-width album art, title, and artist; follows the system dark/light theme
+  full-width album art, title, and artist. Shuffle and repeat indicators appear
+  when the player reports those modes as active. The panel follows the system theme.
 - **Multi-session** — when multiple media apps are active simultaneously, a
   session count chip appears in the top-right corner; tap it to cycle through
   sessions
