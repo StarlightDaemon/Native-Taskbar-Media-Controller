@@ -2,7 +2,11 @@
 
 > A [Windhawk](https://windhawk.net) mod that injects a native media controller directly into the Windows 11 taskbar.
 
-**Status: v1.5.0**
+**Current release: v1.5.0**
+
+Native Taskbar Media Controller remains available as a standalone Windhawk mod for people who just want media controls in the Windows 11 taskbar. Development has slowed while another project takes priority.
+
+The unreleased candidate built successfully for x64 Windows. In 28 offline DLL unloads, delayed media, artwork, and UI callbacks finished or were canceled before the test DLL unloaded. The candidate’s behavior in the live Windows 11 taskbar, including its shuffle and repeat indicators, still awaits testing in Explorer with Windhawk. [Candidate and verification details](https://github.com/StarlightDaemon/Native-Taskbar-Media-Controller/blob/73eb5af3736b0d23b9943f0dfbaf66e5e5742640/.raiden/state/WORK_LOG.md#2026-12-05-combined-safety-and-flyout-candidate)
 
 Inserts the widget directly into the taskbar's own XAML tree (`Grid#RootGrid` under `Taskbar.TaskbarFrame`). The widget inherits the taskbar's z-ordering, auto-hide handling, and DPI scaling. The hover flyout uses its own Win32 window.
 
