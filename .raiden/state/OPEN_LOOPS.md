@@ -4,11 +4,19 @@
 
 ## Active
 
+- **OL-15 · held: owner** — Live acceptance of shuffle and repeat indicators.
 - **OL-17 · held: owner** — Runtime acceptance of the worker, artwork and settings changes. Loading the branch in Windhawk requires owner approval.
+
+### OL-15: SC-HT-3 shuffle/repeat flyout icons — live test
+
+- **Status:** held: owner
+- **Gate:** loading the mod in Windhawk is the owner's step (AGENTS.md).
+- **What exists:** the combined candidate includes the feature from `claude/sc-ht-3`. `MediaState` gains `isShuffle` and `repeatMode`, read from `PlaybackInfo.IsShuffleActive` / `AutoRepeatMode` in `UpdateOneSessionAsync`; the flyout draws Segoe MDL2 shuffle / repeat-all / repeat-one icons on the artist line, only when on.
+- **Next step:** when the owner resumes live testing, load the combined candidate, play something in Spotify (reports both) and in a browser (reports neither), toggle shuffle/repeat, hover the widget. Success: icons appear and clear within about a second; no icons for sources that don't report them; artist text stays clear of the icons. Record the result alongside OL-17 before promotion.
 
 ### OL-17 · Worker, artwork and settings acceptance
 
-The branch replaces the shared temp-file icon, bounds thumbnail input and decoded pixels, joins dedicated workers and publishes settings as a snapshot. Local verification covers compilation, linking, the in-memory icon and decoding, image size boundaries, and early and delayed worker stops. During owner-authorized runtime testing, check repeated unload with media and artwork active, cold and warm startup, session switching during art loads, normal and missing artwork, Libby, fullscreen transitions, settings changes and changing position back to Right. Coordinate the independent OL-15 feature branch before integration.
+The branch replaces the shared temp-file icon, bounds thumbnail input and decoded pixels, joins dedicated workers and publishes settings as a snapshot. Local verification covers compilation, linking, the in-memory icon and decoding, image size boundaries, and early and delayed worker stops. During owner-authorized runtime testing, check repeated unload with media and artwork active, cold and warm startup, session switching during art loads, normal and missing artwork, Libby, fullscreen transitions, settings changes and changing position back to Right. Use the combined candidate for both OL-15 and OL-17.
 
 ## OL-16 · Asynchronous callbacks during hot unload · closed on the safety branch, 2026-12-03
 

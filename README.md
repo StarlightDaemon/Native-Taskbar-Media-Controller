@@ -10,7 +10,7 @@ Inserts the widget directly into the taskbar's own XAML tree (`Grid#RootGrid` un
 
 - **Now playing** — title and artist from any GSMTC-compatible source: Spotify, YouTube Music, Windows Media Player, browsers, audiobook apps, and anything else that registers a media session
 - **Playback controls** — play/pause toggle, skip-next, and skip-back; skip buttons are always shown but dimmed when not supported by the source
-- **Hover flyout** — hovering over the widget shows an expanded panel with full-width album art, title, and artist; follows the system dark/light theme
+- **Hover flyout** — hovering over the widget shows an expanded panel with full-width album art, title, and artist; follows the system dark/light theme. Small shuffle and repeat icons appear on the artist line when the source reports them as on (SC-HT-3, not yet in a release)
 - **Multi-session** — when multiple media apps are active simultaneously, a session count chip appears in the top-right corner; tap it to cycle through sessions
 - **Audiobook mode** — sessions longer than one hour (or with chapter keywords) are treated as audiobooks: skip buttons navigate chapters and playback speed is shown next to the title
 
@@ -75,7 +75,6 @@ For the full feature analysis across 11 community forks see the [fork synthesis 
 ### Maybe later
 
 - **Per-app volume control** (SC-HT-5) — deferred; no implementation plan yet. Revisit if the core feature set stabilises at v1.x.
-- **Shuffle / repeat status** (SC-HT-3) — deferred; low priority relative to current roadmap. Revisit alongside SC-HT-5.
 
 <details>
 <summary>Acknowledgements</summary>

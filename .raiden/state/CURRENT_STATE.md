@@ -26,9 +26,10 @@ Current facts only. Dated history is in `WORK_LOG.md`; releases are git tags.
 
 - **Will not be implemented:** the interactive seek bar SC-SP-1 (D-4) and display-only mode SC-0X-1 (D-5).
 - **Next candidates, in order:** SC-HT-1 LRC lyrics overlay (a natural second tier for the flyout); SC-GR-1 FFT audio visualizer (needs a process-compatibility audit first).
-- **Deferred:** SC-HT-5 per-app volume and SC-HT-3 shuffle/repeat status.
+- **In progress (unreleased):** SC-HT-3 shuffle/repeat icons in the flyout, on branch `claude/sc-ht-3`; not live-tested (OL-15).
+- **Deferred:** SC-HT-5 per-app volume.
 - **Parked idea:** a Chrome extension plus native-messaging companion that passes richer Media Session data (such as Libby chapters) to the mod. Revisit only once the core mod is stable.
 
 ## Open items
 
-The unreleased safety work and its verification gates are tracked under [Active](OPEN_LOOPS.md#active).
+The combined candidate is on `codex/integration-candidate`. The owner has deferred live acceptance of the flyout indicators (OL-15) and unload, artwork and settings changes (OL-17). See [Open Loops](OPEN_LOOPS.md#active).

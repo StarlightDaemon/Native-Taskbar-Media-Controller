@@ -1,5 +1,13 @@
 # Work Log
 
+## [2026-12-05] Combined safety and flyout candidate
+
+The `codex/integration-candidate` branch combines OL-16 with the shuffle and repeat indicators. Both indicators now update on a single refresh even when both modes change together. The x64 production build succeeded and the offline host completed 28 fixture DLL unloads, including delayed media and artwork, queued and running UI callbacks, a copied event after revocation, and retained desktop XAML controls. Live acceptance is deferred under OL-15 and OL-17.
+
+## [2026-11-24] SC-HT-3 shuffle/repeat status coded (branch `claude/sc-ht-3`, unreleased)
+
+Owner asked to start SC-HT-3, previously deferred. Scope chosen: show shuffle and repeat state as small icons in the hover flyout only. `MediaState` gets `isShuffle` and `repeatMode` (0 off or unsupported, 1 track, 2 list), filled in `UpdateOneSessionAsync` and included in its change check; `PlaybackInfoChanged` already triggers that function, so toggles update live. Flyout state lives in `g_FlyoutShuffle` and `g_FlyoutRepeat` atomics, refreshed on hover and in `ApplyStateToWidget`. No version bump, no teardown change (no new threads or event tokens). Not compiled or run: loading is the owner's step (OL-15).
+
 ## [2026-11-23] CURRENT_STATE.md trimmed to the current release (OL-12)
 
 Per OL-12, `CURRENT_STATE.md` now holds current facts only. The per-release sections it had accumulated are preserved below, verbatim, as they stood on 2026-11-23 (headings moved down one level). Some statements in them are superseded: for example "Latest release tag: `v1.4.8`" is historical; the current release is v1.5.0.

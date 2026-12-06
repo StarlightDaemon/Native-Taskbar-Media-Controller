@@ -30,6 +30,7 @@ See `CURRENT_STATE.md` for the live ordered candidate list. Full synthesis in th
 - ✓ SC-FLY-1: Hover flyout panel (Win32 WS_POPUP)
 - ✓ SC-UI-1: Blurred album art background — shipped in v1.3.0, removed post-v1.4.7 (theme simplification)
 - ✓ SC-M-3: Middle-click to close session
+- SC-HT-3: Shuffle / repeat status in the flyout — coded 2026-11-24 on `claude/sc-ht-3`, unreleased; awaiting a live test (OL-15)
 
 **Remaining from synthesis (not yet implemented):**
 - SC-HT-1: LRC lyrics (HibritTofas)
@@ -37,4 +38,3 @@ See `CURRENT_STATE.md` for the live ordered candidate list. Full synthesis in th
 
 **Deferred / maybe later:**
 - SC-HT-5: Per-app volume control — no implementation plan; deferred
-- SC-HT-3: Shuffle / repeat status — low priority; deferred alongside SC-HT-5
