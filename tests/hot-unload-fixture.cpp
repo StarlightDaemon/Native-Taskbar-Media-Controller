@@ -2,7 +2,7 @@
 // code from the engine. The host never calls the mod's initialization hook.
 #include "../native-taskbar-media-controller.wh.cpp"
 
-static bool CheckTimeline() {
+extern "C" __declspec(dllexport) bool CheckTimeline() {
     if (NormalizeTimeline(10'000, 50'000, 30'000) != PlaybackTimeline{2, 4} ||
         NormalizeTimeline(-10'000, 20'000, -20'000) != PlaybackTimeline{0, 3} ||
         NormalizeTimeline(0, 20'000, 30'000) != PlaybackTimeline{2, 2} ||
@@ -66,7 +66,6 @@ extern "C" __declspec(dllexport) bool CheckReadOrder(void* sessionAbi, HANDLE re
     GlobalSystemMediaTransportControlsSession session{nullptr};
     copy_from_abi(session, sessionAbi);
     if (ReplaceSessions(OfflineSessions{session}, ++g_EnumerationRequest) != 1) return false;
-    if (!CheckTimeline()) return false;
     UpdateOneSessionAsync(0, 0); // old subscription must not initiate a read
     auto first = UpdateOneSessionAsync(0, 1);
     auto second = UpdateOneSessionAsync(0, 1);
@@ -85,7 +84,7 @@ extern "C" __declspec(dllexport) bool CheckReadOrder(void* sessionAbi, HANDLE re
 extern "C" __declspec(dllexport) void StartArt(void* streamAbi) {
     IRandomAccessStreamReference ref{nullptr};
     copy_from_abi(ref, streamAbi);
-    LoadArtworkAsync({}, ref);
+    LoadArtworkAsync({}, ref, g_FlyoutArtRevision);
 }
 
 extern "C" __declspec(dllexport) void PostUi(void* dispatcherAbi, HANDLE effect) {
@@ -105,6 +104,86 @@ extern "C" __declspec(dllexport) void PostRunningUi(void* dispatcherAbi, HANDLE 
     });
 }
 
+static_assert(!ValidArtSize(0) && ValidArtSize(32ULL << 20) && !ValidArtSize((32ULL << 20) + 1));
+static_assert(ScaleArtwork(0, 1) == ArtworkSize{} && ScaleArtwork(1, 0) == ArtworkSize{});
+static_assert(ScaleArtwork(16384, 1) == ArtworkSize{512, 1});
+static_assert(ScaleArtwork(1, 16384) == ArtworkSize{1, 512});
+static_assert(ScaleArtwork(16385, 1) == ArtworkSize{} && ScaleArtwork(UINT32_MAX, UINT32_MAX) == ArtworkSize{});
+static_assert(ScaleArtwork(8192, 4096) == ArtworkSize{512, 256});
+static_assert(ScaleArtwork(8192, 4097) == ArtworkSize{});
+static_assert(ScaleArtwork(192, 192) == ArtworkSize{192, 192});
+
+static bool CheckWidget(Binding const& ui, Grid widget) {
+    auto copy = FindByName<TextBlock>(widget, kTitleName2);
+    if (!copy || copy.Visibility() != Visibility::Collapsed) return false;
+    auto canvas = FindByName<Canvas>(widget, kTitleCanvasName);
+    auto title = FindByName<TextBlock>(widget, kTitleName);
+    if (!canvas || !title) return false;
+    // Exercise real XAML layout even though this host has no visible window.
+    title.Text(L"A long title for a narrow widget");
+    canvas.Measure({48, 20});
+    canvas.Arrange({0, 0, 48, 20});
+    StartMarqueeIfNeeded(ui, canvas, title);
+    if (!ui->marquee || copy.Visibility() != Visibility::Visible) return false;
+    g_Settings.marqueeScroll = false;
+    StartMarqueeIfNeeded(ui, canvas, title);
+    if (ui->marquee || copy.Visibility() != Visibility::Collapsed) return false;
+    g_Settings.marqueeScroll = true;
+    title.Text(L"A");
+    canvas.Measure({240, 20});
+    canvas.Arrange({0, 0, 240, 20});
+    StartMarqueeIfNeeded(ui, canvas, title);
+    if (ui->marquee || copy.Visibility() != Visibility::Collapsed) return false;
+    title.Text(L"");
+    auto& m = g_MediaStates[0];
+    g_MediaStateCount = 1;
+    m.title = L"First";
+    m.artist = L"Artist";
+    m.isPlaying = true;
+    ApplyTimeline(m, {10000, 60000}, GetTickCount64());
+    ApplyStateToWidget(ui, widget);
+    if (!ui->timer || g_FlyoutTitleStr != L"First") return false;
+    m.title = L"Second";
+    m.artist = L"Other";
+    m.isShuffle = true;
+    m.repeatMode = 2;
+    g_Settings.showProgress = false;
+    ApplyStateToWidget(ui, widget);
+    if (ui->timer || g_FlyoutTitleStr != L"Second" || g_FlyoutArtistStr != L"Other" ||
+        !g_FlyoutShuffle || g_FlyoutRepeat != 2) return false;
+    g_Settings.showProgress = true;
+    m = {};
+    g_MediaStateCount = 0;
+    ApplyStateToWidget(ui, widget);
+    return g_FlyoutTitleStr.empty() && !g_FlyoutShuffle && !g_FlyoutRepeat;
+}
+
+static bool CheckArtwork(Grid widget) {
+    InMemoryRandomAccessStream stream;
+    DataWriter writer(stream);
+    writer.WriteBytes(kLibbyIconPng);
+    auto write = writer.StoreAsync();
+    PumpUntil([&] { return write.Status() != AsyncStatus::Started; });
+    if (write.GetResults() != sizeof(kLibbyIconPng)) return false;
+    writer.DetachStream();
+    stream.Seek(0);
+    auto ref = RandomAccessStreamReference::CreateFromStream(stream);
+    auto image = FindByName<Image>(widget, kAlbumArtName);
+    if (!image) return false;
+    image.Tag(ref);
+    auto decode = [&](uint64_t revision) {
+        auto action = LoadArtworkAsync(make_weak(image), ref, revision);
+        PumpUntil([&] { return action.Status() != AsyncStatus::Started; });
+        action.GetResults();
+        return image.Source() && image.Visibility() == Visibility::Visible;
+    };
+    // A retained image may finish decoding after its flyout was replaced.
+    if (!decode(g_FlyoutArtRevision - 1) || g_FlyoutArtHBitmap) return false;
+    image.Source(nullptr);
+    return decode(g_FlyoutArtRevision) && g_FlyoutArtHBitmap &&
+           g_FlyoutArtBmpW == 192 && g_FlyoutArtBmpH == 192;
+}
+
 extern "C" __declspec(dllexport) HRESULT AttachOfflineWidget(void* rootAbi) {
     try {
         Grid root{nullptr};
@@ -112,6 +191,8 @@ extern "C" __declspec(dllexport) HRESULT AttachOfflineWidget(void* rootAbi) {
         InjectWidgetInto(root);
         auto ui = CurrentWidget();
         auto widget = ui->widget.get();
+        if (!CheckWidget(ui, widget)) return E_FAIL;
+        if (!CheckArtwork(widget)) return E_UNEXPECTED;
         StartProgressTimer(ui, widget);
         return S_OK;
     } catch (...) { return to_hresult(); }

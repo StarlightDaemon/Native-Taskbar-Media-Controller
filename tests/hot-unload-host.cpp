@@ -22,7 +22,7 @@ using namespace Windows::UI::Core;
 static void Check(bool ok, char const* reason) {
     if (!ok) {
         std::fprintf(stderr, "FAIL: %s\n", reason);
-        std::fflush(stdout);
+        std::fflush(stderr);
         ExitProcess(1);
     }
 }
@@ -315,6 +315,8 @@ int wmain(int argc, wchar_t** argv) try {
     {
         HMODULE dll = LoadLibraryW(argv[1]);
         Check(dll != nullptr, "load read order fixture");
+        Check(Export<bool(*)()>(dll, "CheckTimeline")(), "timeline interpolation and bounds");
+        std::puts("PASS timeline interpolation, seek, pause, rates, duration and bounds");
         std::puts("RUN reverse metadata completions");
         auto order = Export<bool(*)(void*, HANDLE)>(dll, "CheckReadOrder");
         auto session = make_self<Session>();
@@ -351,7 +353,7 @@ int wmain(int argc, wchar_t** argv) try {
             std::printf("RUN XAML %s %u/4\n", n % 2 ? "MTA" : "STA", n+1);
             RunXaml(argv[1], (n % 2) != 0);
         }
-        std::puts("PASS real XAML widget retained across STA and MTA unload (4 DLL unloads)");
+        std::puts("PASS XAML scrolling, captions, progress, artwork and retained widgets across STA and MTA unload (4 DLL unloads)");
         xaml.Close();
     }
     DestroyWindow(window);

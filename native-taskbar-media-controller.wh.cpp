@@ -31,15 +31,16 @@ auto-hide handling, and DPI scaling. The hover flyout uses its own Win32 window.
 - **Multi-session** — when multiple media apps are active simultaneously, a
   session count chip appears in the top-right corner; tap it to cycle through
   sessions
-- **Audiobook mode** — sessions longer than one hour (or with chapter keywords)
-  are treated as audiobooks: skip buttons navigate chapters and playback speed
-  is shown next to the title
+- **Audiobook mode** — for sessions over an hour, or over 15 minutes with
+  `Chapter ` in the title, screen readers announce chapter controls and author.
+  The player handles previous and next. Nonstandard playback speed appears
+  on the artist line.
 
 Also includes: scrolling marquee title, inline album art, track progress bar
 with position/duration timestamp, smooth progress interpolation between SMTC
 ticks, text crossfade on track changes, widget fade animations, acrylic
 frosted-glass background, adaptive text color, fullscreen auto-hide, live
-repositioning as tray icons change, double-click to focus the source app, and
+repositioning as tray icons change, double-click to minimize or restore the source app, and
 middle-click to stop the session.
 
 ## Compatibility
@@ -54,12 +55,12 @@ regardless of which browser is used.
 | **Chromium browsers** — Chrome, Edge, Brave, Opera, Vivaldi, Arc, Thorium | — | One SMTC session per browser process; all open tabs share it |
 | **Firefox** | — | Full title and artist; no timeline data (Mozilla bug 1689538) |
 | **Libby** | — | Runs as a Chrome extension; the mod substitutes an embedded icon since Libby does not expose cover art via SMTC |
-| **Audiobookshelf** | ✓ | Chapter navigation active for sessions over one hour, or when the title contains the word "Chapter" |
+| **Audiobookshelf** | ✓ | The player determines whether previous and next move between chapters. |
 | **Audible Cloud Player** | — | Browser session via Chromium; treated the same as any other browser tab |
 
 ## Requirements
 
-- Windows 11 (22H2 or later recommended)
+- Windows 11 on x64 (22H2 or later recommended)
 - [Windhawk](https://windhawk.net) mod loader
 */
 // ==/WindhawkModReadme==
@@ -840,19 +841,14 @@ static std::atomic<HWND> g_hTaskbarWnd{ nullptr };
 static std::atomic<HWND> g_FlyoutHwnd{ nullptr };
 static HANDLE g_FlyoutThread   = nullptr;
 
-// Flyout content strings — written on the XAML UI thread, read on the flyout thread.
-static std::mutex   g_FlyoutContentMutex;
-static std::wstring g_FlyoutTitleStr;
-static std::wstring g_FlyoutArtistStr;
-
-// SC-HT-3: shuffle / repeat state of the active session, shown as small icons in
-// the flyout. Written on the XAML UI thread, read on the flyout thread.
-static std::atomic<bool> g_FlyoutShuffle{ false };
-static std::atomic<int>  g_FlyoutRepeat{ 0 };   // 0 off, 1 track, 2 list
-
-// Flyout album art — decoded to HBITMAP once per track on the XAML thread,
-// drawn via StretchBlt on the flyout thread. Mutex prevents torn reads/writes.
-static std::mutex g_FlyoutArtMutex;
+// Publish the caption and modes together. The revision invalidates pending
+// bitmap work even when Explorer retains the previous widget after replacement.
+static std::mutex g_FlyoutContentMutex;
+static std::wstring g_FlyoutTitleStr, g_FlyoutArtistStr;
+static bool g_FlyoutShuffle = false;
+static int g_FlyoutRepeat = 0;
+static uint64_t g_FlyoutArtRevision = 0;
+static std::weak_ptr<WidgetBinding> g_FlyoutOwner;
 static HBITMAP    g_FlyoutArtHBitmap = nullptr;
 static int        g_FlyoutArtBmpW    = 0;
 static int        g_FlyoutArtBmpH    = 0;
@@ -1318,29 +1314,28 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         FillRect(hdc, &rc, bgBrush);
         DeleteObject(bgBrush);
 
-        // Read title and artist under lock
         std::wstring title, artist;
-        {
-            std::lock_guard<std::mutex> lk(g_FlyoutContentMutex);
-            title  = g_FlyoutTitleStr;
-            artist = g_FlyoutArtistStr;
-        }
-
+        bool shuffle;
+        int rep;
         int logPx = GetDeviceCaps(hdc, LOGPIXELSY);
         int pad   = MulDiv(kFlyoutPadDIPs, logPx, 96);
-        // Art square fills the full width (minus padding on each side).
-        int artSz = W - 2 * pad;
+        // Center the square and reserve space for both captions on wide widgets.
+        int artSz = std::max(0, std::min(W - 2 * pad, H - MulDiv(104, logPx, 96)));
         SetBkMode(hdc, TRANSPARENT);
 
         // Album art — full-width square at top, HALFTONE for quality scaling
         {
-            std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
+            std::lock_guard lock(g_FlyoutContentMutex);
+            title = g_FlyoutTitleStr;
+            artist = g_FlyoutArtistStr;
+            shuffle = g_FlyoutShuffle;
+            rep = g_FlyoutRepeat;
             if (g_FlyoutArtHBitmap) {
                 HDC memDC = CreateCompatibleDC(hdc);
                 HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, g_FlyoutArtHBitmap);
                 SetStretchBltMode(hdc, HALFTONE);
                 SetBrushOrgEx(hdc, 0, 0, nullptr);
-                StretchBlt(hdc, pad, pad, artSz, artSz,
+                StretchBlt(hdc, (W - artSz) / 2, pad, artSz, artSz,
                            memDC, 0, 0, g_FlyoutArtBmpW, g_FlyoutArtBmpH, SRCCOPY);
                 SelectObject(memDC, oldBmp);
                 DeleteDC(memDC);
@@ -1390,8 +1385,7 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // artist row; drawn only when active, so unsupported sources show nothing.
         {
             std::wstring icons;
-            if (g_FlyoutShuffle.load()) icons += L"\uE8B1";            // Shuffle
-            int rep = g_FlyoutRepeat.load();
+            if (shuffle) icons += L"\uE8B1";            // Shuffle
             if (rep == 1)      { if (!icons.empty()) icons += L' '; icons += L"\uE8ED"; } // Repeat one
             else if (rep == 2) { if (!icons.empty()) icons += L' '; icons += L"\uE8EE"; } // Repeat all
             if (!icons.empty()) {
@@ -1629,6 +1623,7 @@ static Grid BuildWidget(Binding const& ui) {
 
     TextBlock title2;
     title2.Name(kTitleName2);
+    title2.Visibility(Visibility::Collapsed);
     title2.Foreground(MakeBrush(0xFF, 0xFF, 0xFF, 0xFF));
     title2.FontSize((double)settings.fontSize);
     title2.TextTrimming(TextTrimming::None);
@@ -1656,7 +1651,6 @@ static Grid BuildWidget(Binding const& ui) {
                 clip.Rect(RectHelper::FromCoordinatesAndDimensions(
                     0, 0, (float)e.NewSize().Width, r.Height));
             }
-            if (!GetSettings().marqueeScroll) return;
             auto cv = weakCanvas.get();
             auto tb = weakTitle.get();
             if (cv && tb) StartMarqueeIfNeeded(ui, cv, tb);
@@ -1670,8 +1664,7 @@ static Grid BuildWidget(Binding const& ui) {
             auto cv = weakCanvas.get();
             auto tb = weakTitle.get();
             if (!cv || !tb) return;
-            if (GetSettings().marqueeScroll)
-                StartMarqueeIfNeeded(ui, cv, tb);
+            StartMarqueeIfNeeded(ui, cv, tb);
         }));
 
     textCol.Children().Append(titleCanvas);
@@ -1847,23 +1840,10 @@ static Grid BuildWidget(Binding const& ui) {
     ui->events.enter = root.PointerEntered(auto_revoke, PointerEventHandler(
         [](IInspectable const&, PointerRoutedEventArgs const&) {
             if (g_Unloading) return;
-            std::wstring title, artist;
-            bool shuffle = false; int repeat = 0;
+            if (g_FullscreenHidden) return;
             {
-                std::lock_guard<std::mutex> mk(g_MediaMutex);
-                if (g_ActiveSessionIndex >= 0 && g_ActiveSessionIndex < g_MediaStateCount) {
-                    title  = g_MediaStates[g_ActiveSessionIndex].title;
-                    artist = g_MediaStates[g_ActiveSessionIndex].artist;
-                    shuffle = g_MediaStates[g_ActiveSessionIndex].isShuffle;
-                    repeat  = g_MediaStates[g_ActiveSessionIndex].repeatMode;
-                }
-            }
-            g_FlyoutShuffle.store(shuffle);
-            g_FlyoutRepeat.store(repeat);
-            {
-                std::lock_guard<std::mutex> lk(g_FlyoutContentMutex);
-                g_FlyoutTitleStr  = std::move(title);
-                g_FlyoutArtistStr = std::move(artist);
+                std::lock_guard lock(g_MediaMutex);
+                if (!g_MediaStateCount) return;
             }
             if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_SHOW, 0, 0);
         }));
@@ -2030,7 +2010,10 @@ static void StartMarqueeIfNeeded(Binding const& ui, Canvas titleCanvas, TextBloc
 
     auto scroller = FindByName<StackPanel>(titleCanvas, kTitleScrollerName);
 
-    if (canvasW <= 0 || textW <= canvasW) {
+    const bool scroll = GetSettings().marqueeScroll && canvasW > 0 && textW > canvasW;
+    if (auto copy = FindByName<TextBlock>(titleCanvas, kTitleName2))
+        copy.Visibility(scroll ? Visibility::Visible : Visibility::Collapsed);
+    if (!scroll) {
         // Text fits — reset scroller position and leave static.
         if (scroller)
             if (auto tt = scroller.RenderTransform().try_as<TranslateTransform>())
@@ -2076,9 +2059,26 @@ static void StartMarqueeIfNeeded(Binding const& ui, Canvas titleCanvas, TextBloc
     sb.Begin();
 }
 
+static constexpr bool ValidArtSize(uint64_t bytes) {
+    return bytes > 0 && bytes <= 32ULL * 1024 * 1024;
+}
+
+struct ArtworkSize {
+    uint32_t width, height;
+    bool operator==(ArtworkSize const&) const = default;
+};
+
+static constexpr ArtworkSize ScaleArtwork(uint32_t w, uint32_t h) {
+    if (!w || !h || w > 16384 || h > 16384 || uint64_t(w) * h > 32ULL * 1024 * 1024)
+        return {};
+    constexpr uint32_t maxEdge = 512;
+    uint32_t divisor = std::max({maxEdge, w, h});
+    return {std::max(1U, w * maxEdge / divisor), std::max(1U, h * maxEdge / divisor)};
+}
+
 // All publishing happens on the XAML apartment that starts this coroutine.
 static IAsyncAction LoadArtworkAsync(weak_ref<Image> weakImage,
-                                     IRandomAccessStreamReference ref) {
+                                     IRandomAccessStreamReference ref, uint64_t revision) {
     auto current = [&]() -> Image {
         if (g_Unloading.load()) return nullptr;
         auto image = weakImage.get();
@@ -2087,19 +2087,13 @@ static IAsyncAction LoadArtworkAsync(weak_ref<Image> weakImage,
 
     try {
         auto stream = co_await PendingOperation(ref.OpenReadAsync()).operation;
-        if (!current() || stream.Size() > 32ULL * 1024 * 1024) co_return;
+        if (!current() || !stream || !ValidArtSize(stream.Size())) co_return;
         auto decoder = co_await PendingOperation(BitmapDecoder::CreateAsync(stream)).operation;
         if (!current()) co_return;
         uint32_t w = decoder.PixelWidth();
         uint32_t h = decoder.PixelHeight();
-        if (!w || !h || w > 16384 || h > 16384 || uint64_t(w) * h > 32ULL * 1024 * 1024)
-            co_return;
-
-        // Fit the larger edge to 512 physical pixels, including panoramic art.
-        constexpr uint32_t maxEdge = 512;
-        uint32_t divisor = std::max({maxEdge, w, h});
-        uint32_t width = std::max(1U, w * maxEdge / divisor);
-        uint32_t height = std::max(1U, h * maxEdge / divisor);
+        const auto [width, height] = ScaleArtwork(w, h);
+        if (!width) co_return;
         BitmapTransform transform;
         transform.ScaledWidth(width);
         transform.ScaledHeight(height);
@@ -2140,8 +2134,8 @@ static IAsyncAction LoadArtworkAsync(weak_ref<Image> weakImage,
         }
         memcpy(bits, bytes.data(), byteCount);
         {
-            std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
-            if (g_Unloading.load()) {
+            std::lock_guard lock(g_FlyoutContentMutex);
+            if (g_Unloading || revision != g_FlyoutArtRevision) {
                 DeleteObject(art);
                 co_return;
             }
@@ -2160,7 +2154,7 @@ static IAsyncAction LoadArtworkAsync(weak_ref<Image> weakImage,
 }
 
 static void ApplyStateToWidget(Binding const& ui, Grid widget) {
-    if (!widget || g_Unloading.load()) return;
+    if (!widget || g_Unloading || ui != CurrentWidget()) return;
     const auto settings = GetSettings();
 
     int count = 0;
@@ -2269,7 +2263,8 @@ static void ApplyStateToWidget(Binding const& ui, Grid widget) {
             hstring capturedTitle  = newTitle;
             hstring capturedArtist = newArtist;
 
-            ui->textCompleted = fadeOut.Completed(auto_revoke, [weakTitle1, weakTitle2, weakArtistTb, weakScroller,
+            auto weakCanvas = make_weak(FindByName<Canvas>(widget, kTitleCanvasName));
+            ui->textCompleted = fadeOut.Completed(auto_revoke, [owner = std::weak_ptr(ui), weakCanvas, titleChanged, weakTitle1, weakTitle2, weakArtistTb, weakScroller,
                                capturedTitle, capturedArtist]
                               (IInspectable const&, IInspectable const&) {
                 if (g_Unloading) return;
@@ -2277,6 +2272,12 @@ static void ApplyStateToWidget(Binding const& ui, Grid widget) {
                 if (auto t1 = weakTitle1.get())   t1.Text(capturedTitle);
                 if (auto t2 = weakTitle2.get())   t2.Text(capturedTitle);
                 if (auto at = weakArtistTb.get()) at.Text(capturedArtist);
+                if (titleChanged) {
+                    auto ui = owner.lock();
+                    auto canvas = weakCanvas.get();
+                    auto title = weakTitle1.get();
+                    if (ui && canvas && title) StartMarqueeIfNeeded(ui, canvas, title);
+                }
 
                 // Fade-in storyboard (0.15 s).
                 Storyboard fadeIn;
@@ -2344,27 +2345,38 @@ static void ApplyStateToWidget(Binding const& ui, Grid widget) {
         AutomationProperties::SetName(skipFwdBtn,
             isAudiobook ? L"Next chapter" : L"Skip forward");
 
-    // Publish both modes before requesting a repaint, including when both change.
-    const bool shuffleChanged = g_FlyoutShuffle.exchange(isShuffle) != isShuffle;
-    const bool repeatChanged = g_FlyoutRepeat.exchange(repeatMode) != repeatMode;
-    if (shuffleChanged || repeatChanged) {
-        if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_UPDATE, 0, 0);
-    }
-
-    // The Image owns its current request. Timeline refreshes reuse it, and a
-    // late completion can only publish while the same request is still selected.
-    if (artEl && artEl.Tag() != thumbnailRef) {
-        artEl.Tag(thumbnailRef);
-        artEl.Source(nullptr);
-        artEl.Visibility(Visibility::Collapsed);
-        {
-            std::lock_guard<std::mutex> lk(g_FlyoutArtMutex);
+    bool refreshArt = artEl && artEl.Tag() != thumbnailRef;
+    bool repaint;
+    uint64_t revision;
+    {
+        std::lock_guard lock(g_FlyoutContentMutex);
+        refreshArt = refreshArt || g_FlyoutOwner.lock() != ui;
+        repaint = refreshArt || g_FlyoutTitleStr != title || g_FlyoutArtistStr != artist ||
+                  g_FlyoutShuffle != isShuffle || g_FlyoutRepeat != repeatMode;
+        if (repaint) {
+            g_FlyoutTitleStr = title;
+            g_FlyoutArtistStr = artist;
+            g_FlyoutShuffle = isShuffle;
+            g_FlyoutRepeat = repeatMode;
+        }
+        if (refreshArt) {
+            g_FlyoutOwner = ui;
+            ++g_FlyoutArtRevision;
             if (g_FlyoutArtHBitmap) DeleteObject(g_FlyoutArtHBitmap);
             g_FlyoutArtHBitmap = nullptr;
             g_FlyoutArtBmpW = g_FlyoutArtBmpH = 0;
         }
-        if (HWND fly = g_FlyoutHwnd.load()) PostMessageW(fly, WM_FLYOUT_UPDATE, 0, 0);
-        if (thumbnailRef) LoadArtworkAsync(make_weak(artEl), thumbnailRef);
+        revision = g_FlyoutArtRevision;
+    }
+    if (HWND fly = g_FlyoutHwnd.load()) {
+        if (!hasMedia || g_FullscreenHidden) PostMessageW(fly, WM_FLYOUT_HIDE_NOW, 0, 0);
+        else if (repaint) PostMessageW(fly, WM_FLYOUT_UPDATE, 0, 0);
+    }
+    if (artEl && refreshArt) {
+        artEl.Tag(thumbnailRef);
+        artEl.Source(nullptr);
+        artEl.Visibility(Visibility::Collapsed);
+        if (thumbnailRef) LoadArtworkAsync(make_weak(artEl), thumbnailRef, revision);
     }
 
     // Apply system-integrated Acrylic background (only once; brush persists across updates).
@@ -3213,7 +3225,11 @@ void Wh_ModSettingsChanged() {
                 if (auto a = FindByName<TextBlock>(g, kArtistName)) a.FontSize(fs);
                 if (auto ts = FindByName<TextBlock>(g, kTimestampName))
                     ts.FontSize(std::max(8.0, fs - 2.0));
-                if (auto s = FindByName<TextBlock>(g, kSessionCountName)) s.FontSize(fs);
+                if (auto s = FindByName<TextBlock>(g, kSessionCountName))
+                    s.FontSize(std::max(8.0, fs - 2.0));
+                auto canvas = FindByName<Canvas>(g, kTitleCanvasName);
+                auto title = FindByName<TextBlock>(g, kTitleName);
+                if (canvas && title) StartMarqueeIfNeeded(ui, canvas, title);
                 ApplyStateToWidget(ui, g);
                 UpdateWidgetMargin(ui);  // must run on UI thread
             });
