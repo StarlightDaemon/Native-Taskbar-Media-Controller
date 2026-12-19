@@ -42,15 +42,15 @@ $process = [Diagnostics.Process]::Start($start)
 try {
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
-    if (!$process.WaitForExit(60000)) {
+    $timedOut = !$process.WaitForExit(60000)
+    if ($timedOut) {
         $process.Kill()
         $process.WaitForExit()
-        Write-Output $stdout.GetAwaiter().GetResult()
-        throw 'The offline unload host exceeded its 60-second watchdog.'
     }
     Write-Output $stdout.GetAwaiter().GetResult()
     $errors = $stderr.GetAwaiter().GetResult()
     if ($errors) { Write-Output $errors }
+    if ($timedOut) { throw 'The offline unload host exceeded its 60-second watchdog.' }
     if ($process.ExitCode) { throw "Offline host failed ($($process.ExitCode))" }
 } finally {
     $process.Dispose()

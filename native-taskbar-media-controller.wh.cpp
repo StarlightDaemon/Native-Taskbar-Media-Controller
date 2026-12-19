@@ -170,11 +170,10 @@ using namespace Windows::Graphics::Imaging;
 // Usage: try { ... } WH_CATCH(L"context")
 #define WH_CATCH(ctx)                                                          \
     catch (winrt::hresult_error const& e) {                                    \
-        Wh_Log(L"[" ctx L"] hresult 0x%08X: %s", (unsigned)e.code().value,    \
-               e.message().c_str());                                           \
+        Wh_Log(L"[" ctx L"] hresult 0x%08X", (unsigned)e.code().value);         \
     }                                                                          \
-    catch (std::exception const& e) {                                          \
-        Wh_Log(L"[" ctx L"] std::exception (see debug log)"); (void)e;         \
+    catch (std::exception const&) {                                            \
+        Wh_Log(L"[" ctx L"] std::exception");                                  \
     }                                                                          \
     catch (...) {                                                              \
         Wh_Log(L"[" ctx L"] unknown exception");                               \
@@ -682,7 +681,31 @@ enum class SessionSource {
     BrowserFirefox, // Firefox — never exposes timeline data (Mozilla bug 1689538)
 };
 
+struct PlaybackTimeline {
+    int64_t positionMs = 0;
+    int64_t durationMs = 0;
+    bool operator==(PlaybackTimeline const&) const = default;
+};
+
+// Subtract ordered 100 ns timestamps as unsigned values so even a timeline
+// spanning the entire signed TimeSpan range can be converted safely.
+static PlaybackTimeline NormalizeTimeline(int64_t start, int64_t end, int64_t position) {
+    if (end <= start) return {};
+    auto fromStart = [start](int64_t time) {
+        return static_cast<int64_t>((uint64_t(time) - uint64_t(start)) / 10'000);
+    };
+    return {fromStart(std::clamp(position, start, end)), fromStart(end)};
+}
+
+static PlaybackTimeline ReadTimeline(GlobalSystemMediaTransportControlsSession const& session) {
+    auto tl = session.GetTimelineProperties();
+    if (!tl) return {};
+    return NormalizeTimeline(tl.StartTime().count(), tl.EndTime().count(), tl.Position().count());
+}
+
 struct MediaState {
+    uint64_t generation = 0;
+    uint64_t metadataRequest = 0;
     std::wstring title;
     std::wstring artist;
     std::wstring sessionId;    // AUMID (SourceAppUserModelId)
@@ -692,10 +715,10 @@ struct MediaState {
     bool canSkipBackward = false; // SMTC Controls.IsPreviousEnabled — previous track/chapter
     bool isShuffle = false;       // SC-HT-3: PlaybackInfo.IsShuffleActive (false when unsupported)
     int  repeatMode = 0;          // SC-HT-3: 0 = off/unsupported, 1 = repeat track, 2 = repeat list
-    int64_t positionMs = 0;
-    int64_t durationMs = 0;
-    bool isAudiobook = false;          // true when durationMs > 1 hour
-    std::wstring positionFormatted;    // "MM:SS" or "HH:MM:SS" — updated with timeline
+    PlaybackTimeline timeline;
+    ULONGLONG sampleTick = 0;
+    uint64_t timelineRequest = 0;
+    bool isAudiobook = false;
     GlobalSystemMediaTransportControlsSession session{ nullptr };
     event_token propsChangedToken{};
     event_token playbackChangedToken{};
@@ -704,10 +727,27 @@ struct MediaState {
     SessionSource source = SessionSource::Unknown;         // set at enumeration time
 };
 
+static bool ApplyTimeline(MediaState& m, PlaybackTimeline next, ULONGLONG now, bool reset = false) {
+    const bool changed = m.timeline != next;
+    if (changed || reset) m.sampleTick = now;
+    m.timeline = next;
+    m.isAudiobook = next.durationMs > 3'600'000 ||
+        (next.durationMs > 900'000 && m.title.find(L"Chapter ") != std::wstring::npos);
+    return changed;
+}
+
+static int64_t DisplayPosition(MediaState const& m, ULONGLONG now) {
+    const auto [pos, duration] = m.timeline;
+    if (!m.isPlaying || now <= m.sampleTick || !std::isfinite(m.playbackRate)) return pos;
+    double estimate = pos + (now - m.sampleTick) * m.playbackRate;
+    return static_cast<int64_t>(std::clamp(estimate, 0.0, double(duration)));
+}
+
 static MediaState g_MediaStates[MAX_SESSIONS];
 static int g_MediaStateCount = 0;
 static int g_ActiveSessionIndex = 0;
 static std::mutex g_MediaMutex;
+static uint64_t g_EnumerationRequest = 0;  // guarded by g_MediaMutex
 static GlobalSystemMediaTransportControlsSessionManager g_SessionManager{ nullptr };
 static event_token g_SessionsChangedToken{};
 
@@ -765,7 +805,6 @@ struct WidgetBinding {
     bool fadeTargetVisible = false;
     DispatcherTimer timer{nullptr};
     DispatcherTimer::Tick_revoker tick;
-    ULONGLONG lastTickMs = 0;
 };
 using Binding = std::shared_ptr<WidgetBinding>;
 static std::mutex g_WidgetMutex;
@@ -1211,7 +1250,7 @@ static void BringSourceAppToFront(const std::wstring& aumid) {
 
     if (IsIconic(ctx.best)) {
         ShowWindow(ctx.best, SW_RESTORE);
-        AllowSetForegroundWindow(ASFW_ANY);
+        // Explorer requests focus directly. No other process needs permission.
         DWORD ourTid = GetCurrentThreadId();
         HWND hwndFg  = GetForegroundWindow();
         DWORD fgTid  = GetWindowThreadProcessId(hwndFg, nullptr);
@@ -1393,7 +1432,8 @@ static LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(hwnd, 1);
         HWND tbar = g_hTaskbarWnd.load();
         if (!tbar) return 0;
-        RECT tr; GetWindowRect(tbar, &tr);
+        RECT tr{};
+        if (!GetWindowRect(tbar, &tr)) return 0;
         int dpi       = GetDpiForWindow(hwnd);
         int widgetWPx = MulDiv(settings.panelWidth, dpi, 96);
         int flyoutH   = MulDiv(kFlyoutHDIPs,          dpi, 96);
@@ -1859,9 +1899,9 @@ static std::wstring FormatMs(int64_t ms, bool forceHours = false) {
     int h = (int)(secs / 3600);
     int m = (int)((secs % 3600) / 60);
     int s = (int)(secs % 60);
-    wchar_t buf[16];
-    if (h > 0 || forceHours) swprintf(buf, 16, L"%d:%02d:%02d", h, m, s);
-    else                     swprintf(buf, 16, L"%d:%02d", m, s);
+    wchar_t buf[32]{};
+    if (h > 0 || forceHours) swprintf(buf, 32, L"%d:%02d:%02d", h, m, s);
+    else                     swprintf(buf, 32, L"%d:%02d", m, s);
     return std::wstring(buf);
 }
 
@@ -1899,25 +1939,20 @@ static void StartProgressTimer(Binding const& ui, Grid widget) {
         auto ui = owner.lock();
         if (!ui || g_Unloading) return;
         // Read session state under mutex — brief critical section.
-        int64_t posMs = 0, durMs = 0;
-        bool playing = false;
+        int64_t displayPos = 0, durMs = 0;
         {
             std::lock_guard<std::mutex> lk(g_MediaMutex);
             int idx = g_ActiveSessionIndex;
-            if (idx >= 0 && idx < g_MediaStateCount) {
-                posMs   = g_MediaStates[idx].positionMs;
-                durMs   = g_MediaStates[idx].durationMs;
-                playing = g_MediaStates[idx].isPlaying;
+            if (idx >= 0 && idx < g_MediaStateCount && g_MediaStates[idx].isPlaying) {
+                auto const& m = g_MediaStates[idx];
+                displayPos = DisplayPosition(m, GetTickCount64());
+                durMs = m.timeline.durationMs;
             }
         }
-        if (!playing || durMs <= 0) {
+        if (durMs <= 0 || !GetSettings().showProgress) {
             StopProgressTimer(ui);
             return;
         }
-        ULONGLONG now     = GetTickCount64();
-        ULONGLONG elapsed = now - ui->lastTickMs;
-        ui->lastTickMs = now;
-        int64_t displayPos = std::min(posMs + (int64_t)elapsed, durMs);
 
         auto w = weakWidget.get();
         if (!w) { StopProgressTimer(ui); return; }
@@ -2156,8 +2191,8 @@ static void ApplyStateToWidget(Binding const& ui, Grid widget) {
             canSkipForward   = m.canSkipForward;
             canSkipBackward  = m.canSkipBackward;
             thumbnailRef     = m.thumbnailRef;
-            positionMs       = m.positionMs;
-            durationMs       = m.durationMs;
+            positionMs       = DisplayPosition(m, GetTickCount64());
+            durationMs       = m.timeline.durationMs;
             isAudiobook      = m.isAudiobook;
             source           = m.source;
             hasMedia = true;
@@ -2358,9 +2393,6 @@ static void ApplyStateToWidget(Binding const& ui, Grid widget) {
                 fill.Fill(MakeBrush(0xCC, fgHi, fgHi, fgHi));  // bright fill
                 double ratio = std::clamp(positionMs / (double)durationMs, 0.0, 1.0);
                 fill.Width(ratio * track.ActualWidth());
-                // Sync timer baseline so interpolation continues from this SMTC-reported
-                // position rather than from whenever the timer originally started.
-                ui->lastTickMs = GetTickCount64();
             }
         }
     }
@@ -2375,15 +2407,8 @@ static void ApplyStateToWidget(Binding const& ui, Grid widget) {
         }
     }
 
-    // SC-HT-4: manage the interpolation timer based on playback state.
-    // Only (re)start when not already running — avoids tearing it down on every
-    // state update (play/pause toggle, color change, etc.) and resetting the
-    // elapsed-time baseline unnecessarily.
-    if (isPlaying && durationMs > 0) {
-        if (!ui->timer) {
-            ui->lastTickMs = GetTickCount64();
-            StartProgressTimer(ui, widget);
-        }
+    if (settings.showProgress && isPlaying && durationMs > 0 && !g_FullscreenHidden) {
+        if (!ui->timer) StartProgressTimer(ui, widget);
     } else {
         StopProgressTimer(ui);
     }
@@ -2559,41 +2584,32 @@ static void RemoveWidgets() {
 
 // ---------- GSMTC ----------
 
-static void UpdateTimeline(int idx) {
-
-    GlobalSystemMediaTransportControlsSession session{ nullptr };
+static void UpdateTimeline(int idx, uint64_t generation) {
+    GlobalSystemMediaTransportControlsSession session{nullptr};
+    uint64_t request;
     {
-        std::lock_guard<std::mutex> lk(g_MediaMutex);
-        if (g_Unloading.load() || idx < 0 || idx >= g_MediaStateCount) return;
-        session = g_MediaStates[idx].session;
-    }
-    if (!session) return;
-
-    int64_t posMs = 0, durMs = 0;
-    try {
-        auto tl = session.GetTimelineProperties();
-        if (tl) {
-            auto pos   = tl.Position();
-            auto end   = tl.EndTime();
-            auto start = tl.StartTime();
-            durMs = (end - start).count() / 10'000;
-            posMs = pos.count() / 10'000;
-        }
-    } WH_CATCH(L"UpdateTimeline")
-
-    {
-        std::lock_guard<std::mutex> lk(g_MediaMutex);
-        if (g_Unloading.load() || idx >= g_MediaStateCount) return;
-        if (g_MediaStates[idx].session != session) return;
+        std::lock_guard lock(g_MediaMutex);
+        if (g_Unloading || idx < 0 || idx >= g_MediaStateCount) return;
         auto& m = g_MediaStates[idx];
-        if (m.positionMs == posMs && m.durationMs == durMs) return;
-        m.positionMs = posMs;
-        m.durationMs = durMs;
+        if (m.generation != generation) return;
+        session = m.session;
+        request = ++m.timelineRequest;
     }
-    RefreshWidgetUI();
+    try {
+        auto next = ReadTimeline(session);
+        {
+            std::lock_guard lock(g_MediaMutex);
+            if (g_Unloading || idx >= g_MediaStateCount) return;
+            auto& m = g_MediaStates[idx];
+            if (m.generation != generation || m.timelineRequest != request) return;
+            if (!ApplyTimeline(m, next, GetTickCount64())) return;
+        }
+        RefreshWidgetUI();
+    } WH_CATCH(L"UpdateTimeline")
 }
 
-static IAsyncAction UpdateOneSessionAsync(int idx) {
+static IAsyncAction UpdateOneSessionAsync(int idx, uint64_t generation) {
+    uint64_t request;
 
     GlobalSystemMediaTransportControlsSession session{ nullptr };
     SessionSource source = SessionSource::Unknown;
@@ -2602,6 +2618,8 @@ static IAsyncAction UpdateOneSessionAsync(int idx) {
     {
         std::lock_guard<std::mutex> lk(g_MediaMutex);
         if (g_Unloading.load() || idx < 0 || idx >= g_MediaStateCount) co_return;
+        if (g_MediaStates[idx].generation != generation) co_return;
+        request = ++g_MediaStates[idx].metadataRequest;
         session   = g_MediaStates[idx].session;
         source    = g_MediaStates[idx].source;
         sessionId = g_MediaStates[idx].sessionId;
@@ -2621,7 +2639,6 @@ static IAsyncAction UpdateOneSessionAsync(int idx) {
     bool isShuffle = false;
     int  repeatMode = 0;
     IRandomAccessStreamReference newThumbRef = isLibby ? previousThumb : nullptr;
-    int64_t posMs = 0, durMs = 0;
     try {
         auto props = co_await PendingOperation(session.TryGetMediaPropertiesAsync()).operation;
         if (props) {
@@ -2691,7 +2708,10 @@ static IAsyncAction UpdateOneSessionAsync(int idx) {
             playing = (pb.PlaybackStatus()
                 == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
             // 2b: Playback rate (IReference<double> — null when not supported)
-            if (auto rateRef = pb.PlaybackRate()) playbackRate = rateRef.Value();
+            if (auto rateRef = pb.PlaybackRate()) {
+                double rate = rateRef.Value();
+                if (std::isfinite(rate)) playbackRate = rate;
+            }
             // 2c: Skip forward / backward capability flags
             if (auto ctrls = pb.Controls()) {
                 canSkipForward  = ctrls.IsNextEnabled();
@@ -2711,46 +2731,36 @@ static IAsyncAction UpdateOneSessionAsync(int idx) {
     } WH_CATCH(L"UpdateOneSessionAsync")
     if (g_Unloading) co_return;
 
+    uint64_t timelineRequest;
+    {
+        std::lock_guard lock(g_MediaMutex);
+        auto& m = g_MediaStates[idx];
+        if (g_Unloading || idx >= g_MediaStateCount || m.generation != generation ||
+            m.metadataRequest != request) co_return;
+        timelineRequest = ++m.timelineRequest;
+    }
+    PlaybackTimeline timeline;
+    bool haveTimeline = false;
     try {
-        auto tl = session.GetTimelineProperties();
-        if (tl) {
-            auto pos   = tl.Position();
-            auto end   = tl.EndTime();
-            auto start = tl.StartTime();
-            posMs = pos.count() / 10'000;
-            durMs = (end - start).count() / 10'000;  // 100ns → ms
-        }
+        timeline = ReadTimeline(session);
+        haveTimeline = true;
     } WH_CATCH(L"UpdateOneSessionAsync/Timeline")
 
-    // Audiobook detection: > 1 hour is the primary signal. A chapter keyword in
-    // the title ("Chapter N") combined with > 15 minutes catches short audiobook
-    // chapters (common in Libby and Audiobookshelf) that would otherwise fall
-    // through as NativeApp music. "Part " is intentionally excluded — too many
-    // false positives from music tracks (concept albums, classical works).
-    bool hasChapterKeyword = (title.find(L"Chapter ") != std::wstring::npos);
-    bool isAb = (durMs > 3'600'000LL) ||
-                (durMs > 900'000LL && hasChapterKeyword);
-
-    // Build formatted position string: HH:MM:SS when hours present, else MM:SS.
-    std::wstring posFmt = FormatMs(posMs);
-
     {
-        std::lock_guard<std::mutex> lk(g_MediaMutex);
-        if (g_Unloading.load() || idx >= g_MediaStateCount) co_return;
-        if (g_MediaStates[idx].session != session) co_return;
-
+        std::lock_guard lock(g_MediaMutex);
         auto& m = g_MediaStates[idx];
-        m.positionMs = posMs;
-        m.durationMs = durMs;
-        if (m.title == title && m.artist == artist && m.isPlaying == playing
-            && std::fabs(m.playbackRate - playbackRate) < 0.001
-            && m.canSkipForward == canSkipForward
-            && m.canSkipBackward == canSkipBackward
-            && m.isShuffle == isShuffle
-            && m.repeatMode == repeatMode
-            && m.isAudiobook == isAb
-            && m.thumbnailRef == newThumbRef && m.positionFormatted == posFmt) co_return;
-        m.title          = title;
+        if (g_Unloading || idx >= g_MediaStateCount || m.generation != generation ||
+            m.metadataRequest != request) co_return;
+
+        const bool trackChanged = m.title != title || m.artist != artist;
+        const bool reset = trackChanged || m.isPlaying != playing || m.playbackRate != playbackRate;
+        if (trackChanged) m.title = std::move(title);
+        // A timeline event during the provider call takes precedence.
+        if (m.timelineRequest != timelineRequest || !haveTimeline) timeline = m.timeline;
+        const bool timeChanged = ApplyTimeline(m, timeline, GetTickCount64(), reset);
+        if (!reset && !timeChanged && m.canSkipForward == canSkipForward
+            && m.canSkipBackward == canSkipBackward && m.isShuffle == isShuffle
+            && m.repeatMode == repeatMode && m.thumbnailRef == newThumbRef) co_return;
         m.artist         = artist;
         m.isPlaying      = playing;
         m.playbackRate   = playbackRate;
@@ -2758,141 +2768,122 @@ static IAsyncAction UpdateOneSessionAsync(int idx) {
         m.canSkipBackward = canSkipBackward;
         m.isShuffle       = isShuffle;
         m.repeatMode      = repeatMode;
-        m.isAudiobook        = isAb;
-        m.positionFormatted  = posFmt;
-
         m.thumbnailRef = newThumbRef;
     }
     RefreshWidgetUI();
 }
 
-struct SessionCleanupData {
-    GlobalSystemMediaTransportControlsSession session{ nullptr };
-    event_token propsChangedToken{};
-    event_token playbackChangedToken{};
-    event_token timelineChangedToken{};
+// Before publication this owns the proposed subscriptions. After the swap it
+// owns the old ones. Revocation always runs outside the lock, even on failure.
+struct SessionBatch {
+    MediaState states[MAX_SESSIONS];
+    int count = 0;
+
+    ~SessionBatch() {
+        for (int i = 0; i < count; ++i) {
+            auto const& m = states[i];
+            if (!m.session) continue;
+            try {
+                if (m.propsChangedToken.value) m.session.MediaPropertiesChanged(m.propsChangedToken);
+            } WH_CATCH(L"Cleanup/MediaPropertiesChanged")
+            try {
+                if (m.playbackChangedToken.value) m.session.PlaybackInfoChanged(m.playbackChangedToken);
+            } WH_CATCH(L"Cleanup/PlaybackInfoChanged")
+            try {
+                if (m.timelineChangedToken.value) m.session.TimelinePropertiesChanged(m.timelineChangedToken);
+            } WH_CATCH(L"Cleanup/TimelinePropertiesChanged")
+        }
+    }
+
+    void ExchangeLocked(int active) noexcept {
+        std::swap(states, g_MediaStates);
+        std::swap(count, g_MediaStateCount);
+        g_ActiveSessionIndex = active;
+    }
 };
 
-static SessionCleanupData DetachSessionLocked(int idx) {
-    SessionCleanupData cleanup;
-    if (idx < 0 || idx >= g_MediaStateCount) return cleanup;
-    auto& m = g_MediaStates[idx];
-    cleanup.session = m.session;
-    cleanup.propsChangedToken = m.propsChangedToken;
-    cleanup.playbackChangedToken = m.playbackChangedToken;
-    cleanup.timelineChangedToken = m.timelineChangedToken;
-    m = MediaState{};
-    return cleanup;
-}
-
-static void PerformSessionCleanup(const SessionCleanupData& cleanup) {
-    if (!cleanup.session) return;
+template<typename View>
+static int ReplaceSessions(View const& sessions, uint64_t generation) {
     try {
-        if (cleanup.propsChangedToken.value) cleanup.session.MediaPropertiesChanged(cleanup.propsChangedToken);
-    } WH_CATCH(L"Cleanup/MediaPropertiesChanged")
-    try {
-        if (cleanup.playbackChangedToken.value) cleanup.session.PlaybackInfoChanged(cleanup.playbackChangedToken);
-    } WH_CATCH(L"Cleanup/PlaybackInfoChanged")
-    try {
-        if (cleanup.timelineChangedToken.value) cleanup.session.TimelinePropertiesChanged(cleanup.timelineChangedToken);
-    } WH_CATCH(L"Cleanup/TimelinePropertiesChanged")
-}
-
-static void DoEnumerateAndRefresh() {
-    GlobalSystemMediaTransportControlsSessionManager mgr{ nullptr };
-    {
-        std::lock_guard<std::mutex> lk(g_MediaMutex);
-        if (g_Unloading.load()) return;
-        mgr = g_SessionManager;
-    }
-    if (!mgr) return;
-
-    auto sessions = [&]() {
-        try { return mgr.GetSessions(); }
-        catch (...) { return decltype(mgr.GetSessions()){ nullptr }; }
-    }();
-    if (!sessions) { Wh_Log(L"[gsmtc] GetSessions failed"); return; }
-
-    SessionCleanupData cleanupList[MAX_SESSIONS];
-    int cleanupCount = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_MediaMutex);
-        if (g_Unloading.load()) return;
-        cleanupCount = g_MediaStateCount;
-        for (int i = 0; i < g_MediaStateCount; ++i) {
-            cleanupList[i] = DetachSessionLocked(i);
-        }
-        g_MediaStateCount = 0;
-
+        SessionBatch next;
         int playingIdx = -1;
-        for (auto const& s : sessions) {
-            if (g_MediaStateCount >= MAX_SESSIONS) break;
-            auto& m = g_MediaStates[g_MediaStateCount];
+        // Complete all fallible collection reads before subscribing.
+        const auto size = std::min<uint32_t>(sessions.Size(), MAX_SESSIONS);
+        for (uint32_t i = 0; i < size; ++i) {
+            auto s = sessions.GetAt(i);
+            if (!s) continue;
+            auto& m = next.states[next.count++];
+            m.generation = generation;
             m.session = s;
-            m.sessionId = WH_TRY_OR(std::wstring(s.SourceAppUserModelId().c_str()), std::wstring(L""));
-            m.source    = ClassifySessionSource(m.sessionId);
+            m.sessionId = WH_TRY_OR(std::wstring(s.SourceAppUserModelId().c_str()), std::wstring{});
+            m.source = ClassifySessionSource(m.sessionId);
+        }
+        for (int idx = 0; idx < next.count; ++idx) {
+            auto& m = next.states[idx];
+            auto const& s = m.session;
             try {
                 m.propsChangedToken = s.MediaPropertiesChanged(
-                    [idx = g_MediaStateCount](auto&&, auto&&) { UpdateOneSessionAsync(idx); });
+                    [idx, generation](auto&&, auto&&) { UpdateOneSessionAsync(idx, generation); });
             } WH_CATCH(L"DoEnum/MediaPropertiesChanged")
             try {
                 m.playbackChangedToken = s.PlaybackInfoChanged(
-                    [idx = g_MediaStateCount](auto&&, auto&&) { UpdateOneSessionAsync(idx); });
+                    [idx, generation](auto&&, auto&&) { UpdateOneSessionAsync(idx, generation); });
             } WH_CATCH(L"DoEnum/PlaybackInfoChanged")
             try {
                 m.timelineChangedToken = s.TimelinePropertiesChanged(
-                    [idx = g_MediaStateCount](auto&&, auto&&) { UpdateTimeline(idx); });
+                    [idx, generation](auto&&, auto&&) { UpdateTimeline(idx, generation); });
             } WH_CATCH(L"DoEnum/TimelinePropertiesChanged")
             try {
                 auto pb = s.GetPlaybackInfo();
-                if (pb && pb.PlaybackStatus()
-                        == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
-                    if (playingIdx == -1) playingIdx = g_MediaStateCount;
-                }
+                if (playingIdx < 0 && pb && pb.PlaybackStatus()
+                        == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    playingIdx = idx;
             } WH_CATCH(L"DoEnum/GetPlaybackInfo")
-            g_MediaStateCount++;
         }
-        g_ActiveSessionIndex = (playingIdx >= 0) ? playingIdx : 0;
-    }
 
-    for (int i = 0; i < cleanupCount; ++i) {
-        PerformSessionCleanup(cleanupList[i]);
-    }
+        const int count = next.count;
+        std::lock_guard lock(g_MediaMutex);
+        if (g_Unloading || generation != g_EnumerationRequest) return -1;
+        next.ExchangeLocked(std::max(0, playingIdx));
+        return count;
+    } WH_CATCH(L"ReplaceSessions")
+    return -1;
+}
 
-    int n;
-    { std::lock_guard<std::mutex> lk(g_MediaMutex); n = g_MediaStateCount; }
-    for (int i = 0; i < n; ++i) UpdateOneSessionAsync(i);
-    RefreshWidgetUI();
+static void DoEnumerateAndRefresh() {
+    GlobalSystemMediaTransportControlsSessionManager mgr{nullptr};
+    uint64_t generation;
+    {
+        std::lock_guard lock(g_MediaMutex);
+        if (g_Unloading || !g_SessionManager) return;
+        mgr = g_SessionManager;
+        generation = ++g_EnumerationRequest;
+    }
+    try {
+        auto sessions = mgr.GetSessions();
+        if (!sessions) { Wh_Log(L"[gsmtc] GetSessions failed"); return; }
+        int n = ReplaceSessions(sessions, generation);
+        if (n < 0) return;
+        for (int i = 0; i < n; ++i) UpdateOneSessionAsync(i, generation);
+        RefreshWidgetUI();
+    } WH_CATCH(L"DoEnumerateAndRefresh")
 }
 
 static void RemoveMediaSubscriptions() {
-    SessionCleanupData cleanupList[MAX_SESSIONS];
-    int cleanupCount = 0;
-    GlobalSystemMediaTransportControlsSessionManager mgr{ nullptr };
+    SessionBatch old;
+    GlobalSystemMediaTransportControlsSessionManager mgr{nullptr};
     event_token mgrToken{};
     {
-        std::lock_guard<std::mutex> g(g_MediaMutex);
-        mgr = g_SessionManager;
+        std::lock_guard lock(g_MediaMutex);
+        ++g_EnumerationRequest;
+        mgr = std::move(g_SessionManager);
         mgrToken = g_SessionsChangedToken;
         g_SessionsChangedToken = {};
-        g_SessionManager = nullptr;
-
-        cleanupCount = g_MediaStateCount;
-        for (int i = 0; i < g_MediaStateCount; ++i) {
-            cleanupList[i] = DetachSessionLocked(i);
-        }
-        g_MediaStateCount = 0;
+        old.ExchangeLocked(0);
     }
-
     try {
-        if (mgr && mgrToken.value) {
-            mgr.SessionsChanged(mgrToken);
-        }
-    } catch (...) {}
-
-    for (int i = 0; i < cleanupCount; ++i) {
-        PerformSessionCleanup(cleanupList[i]);
-    }
+        if (mgr && mgrToken.value) mgr.SessionsChanged(mgrToken);
+    } WH_CATCH(L"Cleanup/SessionsChanged")
 }
 
 static void RunGsmtcUntilStopped() {
@@ -2947,7 +2938,8 @@ static DWORD WINAPI GsmtcThreadFunc(LPVOID) {
 // Returns false when the taskbar has auto-hidden to ≤30px visible strip.
 static bool IsTaskbarEffectivelyVisible(HWND hTaskbar) {
     if (!hTaskbar || !IsWindowVisible(hTaskbar)) return false;
-    RECT rc; GetWindowRect(hTaskbar, &rc);
+    RECT rc{};
+    if (!GetWindowRect(hTaskbar, &rc)) return false;
     HMONITOR hMon = MonitorFromWindow(hTaskbar, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(MONITORINFO) };
     if (GetMonitorInfo(hMon, &mi)) {

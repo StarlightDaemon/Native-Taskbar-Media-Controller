@@ -49,15 +49,14 @@ struct Delay {
 using MediaHandler = TypedEventHandler<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs>;
 
 struct Session : implements<Session, IGlobalSystemMediaTransportControlsSession> {
-    Delay delay;
+    Delay delay, newer;
     Signal revoked;
     MediaHandler subscriber{nullptr}, copied{nullptr};
     bool retainCopy = false;
     std::atomic<unsigned> reads{0};
 
     auto TryGetMediaPropertiesAsync() {
-        ++reads;
-        return delay.read<GlobalSystemMediaTransportControlsSessionMediaProperties>();
+        return (++reads == 1 ? delay : newer).read<GlobalSystemMediaTransportControlsSessionMediaProperties>();
     }
     event_token MediaPropertiesChanged(MediaHandler const& h) {
         subscriber = h;
@@ -143,7 +142,7 @@ static F Export(HMODULE dll, char const* name) {
 static void Run(wchar_t const* path, HWND window, Scenario scenario, DWORD holdMs) {
     HMODULE dll = LoadLibraryW(path);
     Check(dll != nullptr, "load offline fixture");
-    auto media = Export<void(*)(void*,HANDLE)>(dll, "StartMedia");
+    auto media = Export<bool(*)(void*,HANDLE)>(dll, "StartMedia");
     auto art = Export<void(*)(void*)>(dll, "StartArt");
     auto post = Export<void(*)(void*,HANDLE)>(dll, "PostUi");
     auto stop = Export<void(*)()>(dll, "StopFixture");
@@ -160,7 +159,8 @@ static void Run(wchar_t const* path, HWND window, Scenario scenario, DWORD holdM
 
     if (scenario == Scenario::Media || scenario == Scenario::CopiedEvent) {
         session->retainCopy = scenario == Scenario::CopiedEvent;
-        media(get_abi(session.as<IGlobalSystemMediaTransportControlsSession>()), started.event.get());
+        Check(media(get_abi(session.as<IGlobalSystemMediaTransportControlsSession>()), started.event.get()),
+              "failed enumeration retained the existing subscription");
         started.wait();
     } else if (scenario == Scenario::Artwork) {
         art(get_abi(thumbnail.as<IRandomAccessStreamReference>()));
@@ -223,9 +223,8 @@ static void RunEnteredUi(wchar_t const* path) {
     HMODULE dll = LoadLibraryW(path);
     Check(dll != nullptr, "load running UI fixture");
     auto post = Export<void(*)(void*,HANDLE,HANDLE,HANDLE)>(dll, "PostRunningUi");
-    auto stop = Export<void(*)()>(dll, "StopFixture");
     auto drained = Export<bool(*)()>(dll, "Drained");
-    Signal entered, release, finished, returned;
+    Signal entered, release, finished, returned, stopping;
     std::thread ui([&] {
         init_apartment(apartment_type::single_threaded);
         {
@@ -237,11 +236,12 @@ static void RunEnteredUi(wchar_t const* path) {
     });
     entered.wait();
     std::thread controller([&] {
+        stopping.wait();
         Check(WaitForSingleObject(returned.event.get(), 100) == WAIT_TIMEOUT,
               "unload returned with a running UI callback");
         release.set();
     });
-    stop();
+    Export<void(*)(HANDLE)>(dll, "StopRunningUi")(stopping.event.get());
     returned.set();
     Check(finished.signaled() && drained(), "running UI callback finished before unload returned");
     ui.join();
@@ -301,6 +301,8 @@ static void RunXaml(wchar_t const* path, bool unloadOnWorker) {
 }
 
 int wmain(int argc, wchar_t** argv) try {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     Check(argc == 2, "expected absolute fixture path");
     init_apartment(apartment_type::single_threaded);
     WNDCLASSW wc{};
@@ -310,8 +312,27 @@ int wmain(int argc, wchar_t** argv) try {
     Check(RegisterClassW(&wc) != 0, "register test window");
     HWND window = CreateWindowW(wc.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,wc.hInstance,nullptr);
     Check(window != nullptr, "create message-only window");
+    {
+        HMODULE dll = LoadLibraryW(argv[1]);
+        Check(dll != nullptr, "load read order fixture");
+        std::puts("RUN reverse metadata completions");
+        auto order = Export<bool(*)(void*, HANDLE)>(dll, "CheckReadOrder");
+        auto session = make_self<Session>();
+        session->newer.release.set();
+        Check(order(get_abi(session.as<IGlobalSystemMediaTransportControlsSession>()),
+                    session->delay.release.event.get()) && session->reads == 2, "reverse completion order");
+        std::puts("RUN read order teardown");
+        Export<void(*)()>(dll, "StopFixture")();
+        Check(session->revoked.signaled() && Export<bool(*)()>(dll, "Drained")(), "read order teardown");
+        Check(FreeLibrary(dll) && !GetModuleHandleW(L"hot-unload-fixture.dll"), "unmap read order fixture");
+        std::puts("PASS stale subscription and reverse metadata completions (1 DLL unload)");
+    }
     for (auto scenario : {Scenario::Media, Scenario::Artwork, Scenario::Ui, Scenario::CopiedEvent}) {
-        for (int n=0; n<5; ++n) Run(argv[1], window, scenario, scenario == Scenario::Media && n==0 ? 5500 : 80);
+        for (int n=0; n<5; ++n) {
+            std::printf("RUN %s %d/5\n", scenario == Scenario::Media ? "media" :
+                scenario == Scenario::Artwork ? "artwork" : scenario == Scenario::Ui ? "UI" : "copied event", n+1);
+            Run(argv[1], window, scenario, scenario == Scenario::Media && n==0 ? 5500 : 80);
+        }
         std::printf("PASS %s (5 DLL unloads)\n",
             scenario == Scenario::Media ? "delayed media, including 5.5 seconds after cancellation" :
             scenario == Scenario::Artwork ? "artwork continuation on the unloading STA" :
@@ -319,11 +340,17 @@ int wmain(int argc, wchar_t** argv) try {
             "media event copy retained beyond revocation");
         std::fflush(stdout);
     }
-    for (unsigned n = 0; n < 4; ++n) RunEnteredUi(argv[1]);
+    for (unsigned n = 0; n < 4; ++n) {
+        std::printf("RUN running UI %u/4\n", n+1);
+        RunEnteredUi(argv[1]);
+    }
     std::puts("PASS already-running UI callback (4 DLL unloads)");
     {
         auto xaml = Windows::UI::Xaml::Hosting::WindowsXamlManager::InitializeForCurrentThread();
-        for (unsigned n = 0; n < 4; ++n) RunXaml(argv[1], (n % 2) != 0);
+        for (unsigned n = 0; n < 4; ++n) {
+            std::printf("RUN XAML %s %u/4\n", n % 2 ? "MTA" : "STA", n+1);
+            RunXaml(argv[1], (n % 2) != 0);
+        }
         std::puts("PASS real XAML widget retained across STA and MTA unload (4 DLL unloads)");
         xaml.Close();
     }
