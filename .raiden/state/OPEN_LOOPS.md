@@ -6,23 +6,46 @@
 
 - **OL-15 · held: owner** — Live acceptance of shuffle and repeat indicators.
 - **OL-17 · held: owner** — Runtime acceptance of the worker, artwork and settings changes. Loading the mod in Windhawk requires owner approval.
+- **OL-24 · held: owner** — Live acceptance of the unreleased changes below. Keep results separate from the tagged release.
+
+### OL-24 · Candidate acceptance
+
+**Gate** — The owner must authorize any load in Windhawk. Use the reviewed candidate commit and record the Windows build, player, result and any regression in [the work log](WORK_LOG.md). Offline coverage is in the [fixture](../../tests/hot-unload-fixture.cpp).
+
+1. With two players active, switch tracks and sessions rapidly, remove one player, then unload while artwork is pending. Check for hangs and stale text or art.
+2. Check the time display between sparse updates, after seeking, at different playback rates and on pause. Disable progress and toggle scrolling with both fitting and overflowing titles.
+3. Keep the pointer still across a track change and verify both playback indicators, captions and cover art. Check fullscreen hiding and a wide widget at the display's usual DPI.
+4. Verify that double-click still minimizes and restores Spotify and Libby. Check that the intended player receives focus after restore.
 
 ### OL-15: SC-HT-3 shuffle/repeat flyout icons — live test
 
 - **Status:** held: owner
 - **Gate:** loading the mod in Windhawk is the owner's step (AGENTS.md).
-- **What exists:** v1.6.0 includes the flyout indicators. `MediaState` gains `isShuffle` and `repeatMode`, read from `PlaybackInfo.IsShuffleActive` / `AutoRepeatMode` in `UpdateOneSessionAsync`; the flyout draws Segoe MDL2 shuffle / repeat-all / repeat-one icons on the artist line, only when on.
+- **What exists:** v1.6.0 includes the flyout indicators. `UpdateOneSessionAsync` reads shuffle and repeat from the player. The flyout draws icons on the artist line only for active modes.
 - **Next step:** when the owner resumes live testing, load v1.6.0, play something in Spotify (reports both) and in a browser (reports neither), toggle shuffle/repeat, hover the widget. Success: icons appear and clear within about a second; no icons for sources that don't report them; artist text stays clear of the icons. Record the result alongside OL-17.
 
 ### OL-17 · Worker, artwork and settings acceptance
 
 Version 1.6.0 replaces the shared temp-file icon, bounds thumbnail input and decoded pixels, joins dedicated workers and publishes settings as a snapshot. Local verification covers compilation, linking, the in-memory icon and decoding, image size boundaries, and early and delayed worker stops. During owner-authorized runtime testing, check repeated unload with media and artwork active, cold and warm startup, session switching during art loads, normal and missing artwork, Libby, fullscreen transitions, settings changes and changing position back to Right. Use the tagged v1.6.0 source for both OL-15 and OL-17.
 
+## Closed offline · 2026-12-19
+
+These fixes are local and unreleased. No offline gate remains. OL-24 owns runtime acceptance. See [verification](WORK_LOG.md#2026-12-19-offline-reliability-review) and the [regression host](../../tests/hot-unload-host.cpp).
+
+| Loop | Status | Evidence |
+|---|---|---|
+| OL-18 · Interrupted session replacement | closed | A failing collection read preserves the current subscription until teardown. |
+| OL-19 · Foreground permission scope | closed | The rebuilt DLL no longer references the broad grant. |
+| OL-20 · Timeline updates | closed | Consecutive ticks, seek, speed, pause, duration changes and signed time limits covered. |
+| OL-21 · Out-of-order metadata | closed | Older requests and events from replaced subscriptions cannot overwrite the current read. |
+| OL-22 · Flyout consistency | closed | Caption and indicator changes share a snapshot. Stale artwork cannot publish a flyout bitmap. |
+| OL-23 · Artwork regression coverage | closed | Size boundaries and decoding of the embedded icon exercised offline. |
+
 ## OL-16 · Asynchronous callbacks during hot unload · closed on the safety branch, 2026-12-03
 
 The mod seals new work, cancels registered dispatcher and provider operations, revokes each widget's handlers on its dispatcher, and drains outstanding WinRT delegates and coroutine frames before unloading. The media STA keeps pumping and the mod retains the MTA until teardown finishes. A provider that indefinitely retains a callback can delay unload.
 
-[Offline regression runner](../../tests/verify-hot-unload.ps1) builds the x64 production DLL and a fixture using the same teardown code. Each full run verifies 28 physical DLL unloads, including delayed media, artwork, canceled and already-running UI work, a copied event invoked after revocation, and real XAML controls held by the host after unload. The longest controlled delay is 5.5 seconds after cancellation. Owner-run acceptance in Explorer remains under OL-17.
+[Offline regression runner](../../tests/verify-hot-unload.ps1) builds the x64 production DLL and a fixture using the same teardown code. At v1.6.0 each full run verified 28 physical DLL unloads, including delayed media, artwork, canceled and already-running UI work, a copied event invoked after revocation, and real XAML controls held by the host after unload. The longest controlled delay is 5.5 seconds after cancellation. Owner-run acceptance in Explorer remains under OL-17.
 
 ## ~~OL-12: CURRENT_STATE.md release-note accretion (audit P3 residue)~~ closed (2026-11-23)
 

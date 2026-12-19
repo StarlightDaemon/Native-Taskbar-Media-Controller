@@ -1,5 +1,13 @@
 # Work Log
 
+## 2026-12-19 Offline reliability review
+
+The tagged v1.6.0 source at a4a6828 built and passed 28 isolated unloads before changes. The unreleased candidate preserves the current session list when a provider fails during enumeration, revokes discarded subscriptions outside the media lock and ignores superseded callbacks. The timer now uses the selected session's sample, elapsed time and playback rate. The flyout refreshes captions and modes together, rejects outdated bitmaps and reserves room for text on wide widgets. Error logs keep context and HRESULT while omitting provider messages.
+
+The [offline runner](../../tests/verify-hot-unload.ps1) builds the production DLL, fixture and host. The expanded suite adds reverse metadata completion, interrupted enumeration, progress and artwork checks. Its running-callback case waits for shutdown to start and its watchdog retains both output streams. The final binaries passed three consecutive runs of 29 unloads each, including desktop XAML scrolling and retained-widget checks. The build ran on Windows x64 build 26300 with PowerShell 7.6.9, Windhawk Clang 20.1.3 and the 2.0.0 import library. The production DLL no longer contains the foreground permission grant. All ten setting names match their reads. Release metadata remains at v1.6.0.
+
+No live taskbar, installation, publication or release changes. [OL-24](OPEN_LOOPS.md#active) lists the outstanding candidate checks. Provider-held callbacks can still delay unload and shell internals remain Windows-build dependent.
+
 ## [2026-12-05] v1.6.0 GitHub release
 
 The tagged source includes the flyout shuffle and repeat indicators and the worker, artwork, settings, and hot-unload fixes. The x64 production DLL built successfully and all 28 offline fixture unloads passed on the versioned source. Live Explorer checks remain open under OL-15 and OL-17.
